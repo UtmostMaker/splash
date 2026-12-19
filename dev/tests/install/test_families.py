@@ -17,15 +17,10 @@ ROOT = Path(__file__).resolve().parents[3]
 UNUSABLE = {
     "NemoChonk-Nano-95B-A7B": {
         "--max-concurrent-requests",
-        "--max-cache-disk",
         "--expert-memory",
         "--activations",
         "--verify-rows",
         "--chat-template-file",
-        "--persistent-cache",
-        "--cache-dir",
-        "--max-cache-disk-writes",
-        "--cache-history-spacing",
         "--sparse-kv-memory",
         "--state-format",
         "--cached-states",
@@ -34,8 +29,6 @@ UNUSABLE = {
         "--ple-memory",
         "--ple-file-cache",
         "--loop-adapter",
-        "--language-only",
-        "--max-image-pixels",
     },
     "Qwen3.8-27B": {
         "--expert-memory",

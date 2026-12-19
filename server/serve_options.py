@@ -1449,7 +1449,6 @@ def check_serve_arguments(parser, args):
 # all KV in memory. None means the option has no effect on this layout.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--max-concurrent-requests": 1,
-    "--max-cache-disk": 0,
     "--expert-memory": "off",
 
     "--activations": "bf16",
@@ -1457,10 +1456,6 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--weights": "original",
     "--loop-adapter": None,
     "--chat-template-file": None,
-    "--persistent-cache": None,
-    "--cache-dir": None,
-    "--max-cache-disk-writes": None,
-    "--cache-history-spacing": None,
     "--sparse-kv-memory": None,
     "--ple-memory": None,
     "--ple-file-cache": None,

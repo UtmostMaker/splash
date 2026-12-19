@@ -2,8 +2,11 @@
 
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/SlotFile.hpp"
+#include "model/StateTransfer.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -19,6 +22,7 @@ namespace splash::model {
 class ResidentDecoder final : public Model, public kv::ExtentStorage {
 public:
   struct StatePool;
+  struct StateStaging;
   static constexpr uint32_t maximumContext = NemoChonkModel::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonkModel::vocabulary;
   static constexpr uint32_t imagePatchPixels = NemoChonkModel::imagePatchPixels;
@@ -60,6 +64,17 @@ public:
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
                                                  metal::AllocationFailure &refusal) override;
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
+  [[nodiscard]] bool canSnapshotToDisk() const noexcept override;
+  [[nodiscard]] std::unique_ptr<StateOffload> snapshotToDisk(uint64_t boundary,
+                                                               std::function<void()> completion) override;
+  void setStateFile(std::shared_ptr<SlotFile> stateFile);
+  [[nodiscard]] std::shared_ptr<const CompositeState> adoptState(const SlotRecord &record, uint32_t tokens) const;
+  [[nodiscard]] uint64_t kvPageBytes() const noexcept { return model_.kvPageBytes(); }
+  [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept { return model_.stateSnapshotBytes(); }
+  [[nodiscard]] bool hasMtp() const noexcept { return model_.hasMtp(); }
+  [[nodiscard]] bool usesFp8Kv() const noexcept { return kvFormat_ == NemoKvFormat::Fp8E4M3; }
+  void readPage(uint32_t page, std::span<std::byte> dst) const { model_.readPage(page, dst); }
+  void writePage(uint32_t page, std::span<const std::byte> src) { model_.writePage(page, src); }
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
@@ -86,6 +101,8 @@ private:
   bool allocated_ = false;
   NemoChonkModel model_;
   std::shared_ptr<StatePool> statePool_;
+  std::shared_ptr<SlotFile> stateFile_;
+  std::shared_ptr<StateStaging> stateStaging_;
   std::optional<uint64_t> active_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

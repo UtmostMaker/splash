@@ -268,7 +268,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>(argv[3], "MAX_CONTEXT");
   if (result.residentTarget) {
-    if (loopAdapter || result.persistentCache || result.lanes != 1) throw UsageError("this target runs one request at a time without a loop adapter or persistent cache");
+    if (loopAdapter || result.lanes != 1) throw UsageError("this target runs one request at a time without a loop adapter");
     if (result.kvFormatExplicit && !result.residentKvFp8 && result.kvFormat != kv::Format::BFloat16) throw UsageError("--kv-format for resident targets requires bf16 or fp8");
     if (result.maxContext > model::NemoChonkModel::maximumContext) throw UsageError("MAX_CONTEXT exceeds the target's native context");
   } else {

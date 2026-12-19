@@ -63,7 +63,7 @@ public:
 } // namespace
 
 struct ResidentDecoder::StatePool final {
-  static constexpr uint32_t kSlots = 8;
+  static constexpr uint32_t kSlots = 64;
 
   StatePool(metal::MetalBackend &backend, uint64_t slotBytes) : slotBytes(slotBytes) {
     buffers.reserve(kSlots);
@@ -94,6 +94,12 @@ struct ResidentDecoder::StatePool final {
   std::vector<uint32_t> freeIndices;
 };
 
+struct ResidentDecoder::StateStaging final {
+  explicit StateStaging(uint64_t bytes) : buffer(bytes) {}
+  std::vector<std::byte> buffer;
+  std::atomic<uint32_t> writes{0};
+};
+
 namespace {
 
 struct NemoStateSlot final {
@@ -113,6 +119,10 @@ struct NemoStateSlot final {
     const auto *p = static_cast<const uint8_t *>(pool->buffers[index].contents());
     return {p, pool->slotBytes};
   }
+  std::span<const std::byte> byteSpan() const noexcept {
+    const auto *p = static_cast<const std::byte *>(pool->buffers[index].contents());
+    return {p, pool->slotBytes};
+  }
 
   std::shared_ptr<ResidentDecoder::StatePool> pool;
   uint32_t index = 0;
@@ -124,12 +134,99 @@ public:
   std::shared_ptr<NemoStateSlot> slot;
 };
 
+class NemoCompositeState;
+
+class NemoFileOffload final : public StateOffload {
+public:
+  NemoFileOffload(std::shared_ptr<SlotFile::Operation> operation,
+                  std::shared_ptr<const CompositeState> state,
+                  std::shared_ptr<ResidentDecoder::StateStaging> staging,
+                  std::shared_ptr<NemoStateSlot> ramSlot = {})
+      : ramSlot_(std::move(ramSlot)),
+        staging_(std::move(staging)),
+        state_(std::move(state)),
+        operation_(std::move(operation)) {
+    if (staging_) ++staging_->writes;
+  }
+  ~NemoFileOffload() override {
+    if (operation_) operation_->drain();
+    if (staging_) --staging_->writes;
+    ramSlot_.reset();
+  }
+  [[nodiscard]] bool ready() const noexcept override { return operation_->ready(); }
+  [[nodiscard]] bool finish() override { return operation_->wait(); }
+  [[nodiscard]] const std::shared_ptr<const CompositeState> &state() const noexcept override { return state_; }
+
+private:
+  std::shared_ptr<NemoStateSlot> ramSlot_;
+  std::shared_ptr<ResidentDecoder::StateStaging> staging_;
+  std::shared_ptr<const CompositeState> state_;
+  std::shared_ptr<SlotFile::Operation> operation_;
+};
+
 class NemoCompositeState final : public CompositeState {
 public:
-  explicit NemoCompositeState(std::shared_ptr<NemoStateSlot> s) : slot(std::move(s)) {}
-  [[nodiscard]] uint64_t bytes() const noexcept override { return slot->pool->slotBytes; }
-  [[nodiscard]] uint64_t residentBytes() const noexcept override { return slot->pool->slotBytes; }
+  explicit NemoCompositeState(std::shared_ptr<NemoStateSlot> s,
+                              std::shared_ptr<SlotFile> file = {},
+                              std::shared_ptr<ResidentDecoder::StateStaging> staging = {})
+      : slotBytes(s->pool->slotBytes),
+        slot(std::move(s)),
+        stateFile(std::move(file)),
+        staging(std::move(staging)) {}
+
+  NemoCompositeState(uint64_t bytes, std::shared_ptr<SlotFile::Slot> disk, std::shared_ptr<SlotFile> file)
+      : slotBytes(bytes), diskSlot(std::move(disk)), stateFile(std::move(file)) {}
+
+  [[nodiscard]] uint64_t bytes() const noexcept override { return slotBytes; }
+  [[nodiscard]] uint64_t residentBytes() const noexcept override { return slot ? slotBytes : 0; }
+  [[nodiscard]] bool writable() const noexcept override { return slot != nullptr && stateFile != nullptr; }
+  [[nodiscard]] bool canOffload() const noexcept override {
+    return writable() && stateFile->takesWrite() && staging && staging->writes.load(std::memory_order_relaxed) == 0;
+  }
+  [[nodiscard]] bool canPersist() const noexcept override { return writable() && stateFile->takesWrite(); }
+
+  [[nodiscard]] std::unique_ptr<StateOffload> offload(std::function<void()> completion) const override {
+    if (!canOffload()) return {};
+    auto disk = stateFile->acquire(slotBytes);
+    if (!disk) return {};
+    auto diskState = std::make_shared<NemoCompositeState>(slotBytes, disk, stateFile);
+    std::memcpy(staging->buffer.data(), slot->byteSpan().data(), slotBytes);
+    std::shared_ptr<SlotFile::Operation> op;
+    try {
+      op = stateFile->write(std::move(disk), {std::span<const std::byte>(staging->buffer)}, std::move(completion));
+      if (!op) throw std::logic_error("resident state file closed with no write in flight");
+      return std::make_unique<NemoFileOffload>(std::move(op), std::move(diskState), staging);
+    } catch (...) {
+      if (op) op->drain();
+      throw;
+    }
+  }
+
+  [[nodiscard]] std::unique_ptr<StateOffload> persist(std::function<void()> completion) const override {
+    if (!canPersist()) return {};
+    auto disk = stateFile->acquire(slotBytes);
+    if (!disk) return {};
+    auto diskState = std::make_shared<NemoCompositeState>(slotBytes, disk, stateFile);
+    std::shared_ptr<SlotFile::Operation> op;
+    try {
+      op = stateFile->write(std::move(disk), {slot->byteSpan()}, std::move(completion));
+      if (!op) throw std::logic_error("resident state file closed with no write in flight");
+      return std::make_unique<NemoFileOffload>(std::move(op), std::move(diskState), nullptr, slot);
+    } catch (...) {
+      if (op) op->drain();
+      throw;
+    }
+  }
+
+  void label(std::vector<std::byte> bytes) const override {
+    if (diskSlot && stateFile) stateFile->label(diskSlot, std::move(bytes));
+  }
+
+  uint64_t slotBytes = 0;
   std::shared_ptr<NemoStateSlot> slot;
+  std::shared_ptr<SlotFile::Slot> diskSlot;
+  std::shared_ptr<SlotFile> stateFile;
+  std::shared_ptr<ResidentDecoder::StateStaging> staging;
 };
 
 } // namespace
@@ -166,10 +263,12 @@ struct ResidentDecoder::Sequence final {
   std::optional<uint32_t> pendingToken;
   bool gpuArgmaxValid = false;
   double mtpAcceptEma = 0.55;
-  double mtpMsPerTok[3] = {25.0, 19.5, 21.0};
+  double mtpMsPerTok[4] = {25.0, 19.5, 21.0, 22.0};
   uint32_t mtpProbeCounter = 0;
   uint32_t mtpProbeD2Counter = 0;
+  uint32_t mtpProbeD3Counter = 0;
   bool mtpMeasuredD2 = false;
+  bool mtpMeasuredD3 = false;
 
   uint32_t chooseMtpDepth(uint32_t maxFit) noexcept {
     if (maxFit == 0u) return 0u;
@@ -177,6 +276,16 @@ struct ResidentDecoder::Sequence final {
       if (++mtpProbeCounter < 16u) return 0u;
       mtpProbeCounter = 0u;
       return 1u;
+    }
+    if (maxFit >= 3u) {
+      if (mtpAcceptEma >= 0.72 && (!mtpMeasuredD3 || ++mtpProbeD3Counter >= 32u)) {
+        mtpProbeD3Counter = 0u;
+        return 3u;
+      }
+      if (mtpMeasuredD3 && mtpAcceptEma >= 0.68 &&
+          mtpMsPerTok[3] < std::min(mtpMsPerTok[1], mtpMsPerTok[2]) * 0.98) {
+        return 3u;
+      }
     }
     if (maxFit < 2u) return 1u;
     if (mtpAcceptEma >= 0.65 && (!mtpMeasuredD2 || ++mtpProbeD2Counter >= 24u)) {
@@ -195,10 +304,13 @@ struct ResidentDecoder::Sequence final {
     mtpAcceptEma = 0.8 * mtpAcceptEma + 0.2 * rate;
     if (mtpAcceptEma >= 0.28) mtpProbeCounter = 0u;
     const double msPerTok = elapsedMs / static_cast<double>(1u + acceptedDraft);
-    const uint32_t idx = std::min<uint32_t>(drafted, 2u);
+    const uint32_t idx = std::min<uint32_t>(drafted, 3u);
     if (drafted == 2u && !mtpMeasuredD2) {
       mtpMsPerTok[2] = msPerTok;
       mtpMeasuredD2 = true;
+    } else if (drafted == 3u && !mtpMeasuredD3) {
+      mtpMsPerTok[3] = msPerTok;
+      mtpMeasuredD3 = true;
     } else {
       mtpMsPerTok[idx] = 0.75 * mtpMsPerTok[idx] + 0.25 * msPerTok;
     }
@@ -414,9 +526,12 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.mtpMsPerTok[0] = 25.0;
   sequence.mtpMsPerTok[1] = 19.5;
   sequence.mtpMsPerTok[2] = 21.0;
+  sequence.mtpMsPerTok[3] = 22.0;
   sequence.mtpProbeCounter = 0;
   sequence.mtpProbeD2Counter = 0;
+  sequence.mtpProbeD3Counter = 0;
   sequence.mtpMeasuredD2 = false;
+  sequence.mtpMeasuredD3 = false;
   if (request.prompt.size() > sequence.lookup.tokens().size()) {
     sequence.lookup.append(request.prompt.subspan(sequence.lookup.tokens().size()));
   }
@@ -438,16 +553,112 @@ void ResidentDecoder::end(uint64_t id) {
 
 std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t boundary,
                                                             std::shared_ptr<const CompositeState> state, bool,
-                                                            std::function<void()>) {
+                                                            std::function<void()> completion) {
   const auto *nemo = dynamic_cast<const NemoCompositeState *>(state.get());
   if (active_ != id || !nemo) {
     throw std::logic_error("invalid resident composite state restore");
   }
-  model_.restoreState(boundary, nemo->slot->span());
   auto &seq = *sequences_.at(id);
-  seq.gpuArgmaxValid = false;
-  seq.pendingToken.reset();
-  return {};
+  if (nemo->slot) {
+    model_.restoreState(boundary, nemo->slot->span());
+    seq.gpuArgmaxValid = false;
+    seq.pendingToken.reset();
+    return {};
+  }
+  if (!nemo->diskSlot || !stateFile_) {
+    throw std::logic_error("invalid disk-backed resident composite state restore");
+  }
+
+  class NemoFileRestore final : public StateRestore {
+  public:
+    NemoFileRestore(NemoChonkModel &model, Sequence &seq, std::shared_ptr<StatePool> pool,
+                    std::shared_ptr<SlotFile> stateFile, std::shared_ptr<StateStaging> staging,
+                    std::shared_ptr<SlotFile::Slot> diskSlot, uint32_t boundary,
+                    std::shared_ptr<std::vector<std::byte>> buffer, std::shared_ptr<SlotFile::Operation> op)
+        : model_(model),
+          seq_(seq),
+          pool_(std::move(pool)),
+          stateFile_(std::move(stateFile)),
+          staging_(std::move(staging)),
+          diskSlot_(std::move(diskSlot)),
+          boundary_(boundary),
+          buffer_(std::move(buffer)),
+          op_(std::move(op)) {}
+    ~NemoFileRestore() override {
+      if (op_) op_->drain();
+    }
+    [[nodiscard]] bool ready() const noexcept override { return op_->ready(); }
+    void cancel() noexcept override { op_->cancel(); }
+    [[nodiscard]] bool finish() override {
+      if (!op_->wait()) return false;
+      model_.restoreState(boundary_,
+                          std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buffer_->data()), buffer_->size()));
+      seq_.gpuArgmaxValid = false;
+      seq_.pendingToken.reset();
+      finished_ = true;
+      return true;
+    }
+    [[nodiscard]] std::shared_ptr<const CompositeState> snapshot() override {
+      if (!finished_) return {};
+      const auto idx = pool_->acquire();
+      if (!idx) return {};
+      auto slot = std::make_shared<NemoStateSlot>(pool_, *idx);
+      std::memcpy(slot->span().data(), buffer_->data(), buffer_->size());
+      return std::make_shared<NemoCompositeState>(std::move(slot), stateFile_, staging_);
+    }
+
+  private:
+    NemoChonkModel &model_;
+    Sequence &seq_;
+    std::shared_ptr<StatePool> pool_;
+    std::shared_ptr<SlotFile> stateFile_;
+    std::shared_ptr<StateStaging> staging_;
+    std::shared_ptr<SlotFile::Slot> diskSlot_;
+    uint32_t boundary_ = 0;
+    std::shared_ptr<std::vector<std::byte>> buffer_;
+    std::shared_ptr<SlotFile::Operation> op_;
+    bool finished_ = false;
+  };
+
+  auto buffer = std::make_shared<std::vector<std::byte>>(model_.stateSnapshotBytes());
+  auto op = stateFile_->read(nemo->diskSlot, {std::span<std::byte>(*buffer)}, std::move(completion));
+  if (!op) throw std::runtime_error("resident state file read failed");
+  return std::make_unique<NemoFileRestore>(model_, seq, statePool_, stateFile_, stateStaging_, nemo->diskSlot, boundary,
+                                           std::move(buffer), std::move(op));
+}
+
+void ResidentDecoder::setStateFile(std::shared_ptr<SlotFile> stateFile) {
+  stateFile_ = std::move(stateFile);
+  if (stateFile_ && !stateStaging_) {
+    stateStaging_ = std::make_shared<StateStaging>(model_.stateSnapshotBytes());
+  }
+}
+
+bool ResidentDecoder::canSnapshotToDisk() const noexcept {
+  return active_.has_value() && stateFile_ && stateFile_->takesWrite() && stateStaging_ &&
+         stateStaging_->writes.load(std::memory_order_relaxed) == 0;
+}
+
+std::unique_ptr<StateOffload> ResidentDecoder::snapshotToDisk(uint64_t boundary, std::function<void()> completion) {
+  if (!canSnapshotToDisk() || model_.length() != boundary) return {};
+  const uint64_t bytes = model_.stateSnapshotBytes();
+  auto disk = stateFile_->acquire(bytes);
+  if (!disk) return {};
+  auto diskState = std::make_shared<NemoCompositeState>(bytes, disk, stateFile_);
+  auto op = [&]() -> std::shared_ptr<SlotFile::Operation> {
+    std::shared_ptr<SlotFile::Operation> writeOp;
+    model_.captureState(std::span<uint8_t>(reinterpret_cast<uint8_t *>(stateStaging_->buffer.data()), bytes));
+    writeOp = stateFile_->write(std::move(disk), {std::span<const std::byte>(stateStaging_->buffer)},
+                                std::move(completion));
+    if (!writeOp) throw std::logic_error("resident state file closed with no snapshot write in flight");
+    return writeOp;
+  }();
+  return std::make_unique<NemoFileOffload>(std::move(op), std::move(diskState), stateStaging_);
+}
+
+std::shared_ptr<const CompositeState> ResidentDecoder::adoptState(const SlotRecord &record, uint32_t) const {
+  if (!stateFile_) return {};
+  return std::make_shared<NemoCompositeState>(model_.stateSnapshotBytes(), stateFile_->adopt(record), stateFile_);
 }
 
 std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uint32_t,
@@ -467,7 +678,7 @@ std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
   if (!idx) return {};
   auto slot = std::make_shared<NemoStateSlot>(statePool_, *idx);
   model_.captureState(slot->span());
-  return std::make_shared<NemoCompositeState>(std::move(slot));
+  return std::make_shared<NemoCompositeState>(std::move(slot), stateFile_, stateStaging_);
 }
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,
@@ -506,7 +717,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       auto sub = model_.submitChunk(item.inputTokens.subspan(cursor, targetOff - cursor), false, item.pageTable, {});
       step->extraGpuSeconds += model_.finishChunk(sub).gpuSeconds;
       model_.captureState(res->slot->span());
-      captured.push_back(std::make_shared<NemoCompositeState>(res->slot));
+      captured.push_back(std::make_shared<NemoCompositeState>(res->slot, stateFile_, stateStaging_));
       cursor = targetOff;
       ++capIdx;
     }
@@ -532,7 +743,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     step->finish = [this, &s, last, captured = std::move(captured), endSlot = std::move(endSlot)](ModelStepResult &r) mutable {
       if (endSlot) {
         model_.captureState(endSlot->span());
-        captured.push_back(std::make_shared<NemoCompositeState>(std::move(endSlot)));
+        captured.push_back(std::make_shared<NemoCompositeState>(std::move(endSlot), stateFile_, stateStaging_));
       }
       r.capturedStates = std::move(captured);
       if (last && !s.scoreTokens.empty()) {
@@ -678,7 +889,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           for (auto &[boundary, slot] : capSlots) {
             if (boundary > curPos && boundary <= curPos + accepted) {
               model_.captureVerifySlot(boundary - curPos - 1u, slot->span());
-              r.capturedStates.push_back(std::make_shared<NemoCompositeState>(std::move(slot)));
+              r.capturedStates.push_back(std::make_shared<NemoCompositeState>(std::move(slot), stateFile_, stateStaging_));
               break;
             }
           }
@@ -707,7 +918,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           step->finish = [this, replySlot = std::move(replySlot), replyBoundary](ModelStepResult &r) mutable {
             if (model_.length() == replyBoundary) {
               model_.captureState(replySlot->span());
-              r.capturedStates.push_back(std::make_shared<NemoCompositeState>(std::move(replySlot)));
+              r.capturedStates.push_back(
+                  std::make_shared<NemoCompositeState>(std::move(replySlot), stateFile_, stateStaging_));
             }
           };
         }

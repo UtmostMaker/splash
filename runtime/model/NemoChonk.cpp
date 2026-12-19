@@ -220,8 +220,8 @@ private:
   WeightImages storage_;
 };
 
-// 8 reusable GDP composite state snapshots (~30.19 MiB each) reserved for prefix cache.
-constexpr uint64_t kStatePoolReserveBytes = 8ULL * 32ULL * (24ULL * 64ULL * 128ULL * 4ULL + 3ULL * 16896ULL * 4ULL);
+// 64 reusable GDP composite state snapshots (~30.19 MiB each) + 1 staging slot reserved for prefix cache.
+constexpr uint64_t kStatePoolReserveBytes = 65ULL * 32ULL * (24ULL * 64ULL * 128ULL * 4ULL + 3ULL * 16896ULL * 4ULL);
 
 uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoKvFormat format,
                                        bool hasVision) noexcept {
@@ -1537,6 +1537,54 @@ void NemoChonkModel::clearPage(uint32_t page) {
   };
   for (DsaState &st : dsaStates_) clearState(st);
   if (hasMtp_) clearState(mtpState_);
+}
+
+void NemoChonkModel::readPage(uint32_t page, std::span<std::byte> dst) const {
+  if (page >= totalPages_) throw std::out_of_range("NemoChonk KV page out of range");
+  if (dst.size() != kvPageBytes()) throw std::invalid_argument("NemoChonk KV page buffer size mismatch");
+  size_t off = 0;
+  const auto readState = [&](const DsaState &st) {
+    const auto readBuf = [&](const metal::MetalBuffer &buf) {
+      if (!buf) return;
+      const size_t pageBytes = buf.sizeBytes() / totalPages_;
+      const auto *base = static_cast<const std::byte *>(buf.contents());
+      std::memcpy(dst.data() + off, base + size_t{page} * pageBytes, pageBytes);
+      off += pageBytes;
+    };
+    readBuf(st.kCache);
+    readBuf(st.kScales);
+    readBuf(st.vCache);
+    readBuf(st.vScales);
+    readBuf(st.ikCache);
+    readBuf(st.ikScales);
+  };
+  for (const DsaState &st : dsaStates_) readState(st);
+  if (hasMtp_) readState(mtpState_);
+  if (off != dst.size()) throw std::logic_error("NemoChonk KV page read byte mismatch");
+}
+
+void NemoChonkModel::writePage(uint32_t page, std::span<const std::byte> src) {
+  if (page >= totalPages_) throw std::out_of_range("NemoChonk KV page out of range");
+  if (src.size() != kvPageBytes()) throw std::invalid_argument("NemoChonk KV page buffer size mismatch");
+  size_t off = 0;
+  const auto writeState = [&](const DsaState &st) {
+    const auto writeBuf = [&](const metal::MetalBuffer &buf) {
+      if (!buf) return;
+      const size_t pageBytes = buf.sizeBytes() / totalPages_;
+      auto *base = static_cast<std::byte *>(buf.contents());
+      std::memcpy(base + size_t{page} * pageBytes, src.data() + off, pageBytes);
+      off += pageBytes;
+    };
+    writeBuf(st.kCache);
+    writeBuf(st.kScales);
+    writeBuf(st.vCache);
+    writeBuf(st.vScales);
+    writeBuf(st.ikCache);
+    writeBuf(st.ikScales);
+  };
+  for (const DsaState &st : dsaStates_) writeState(st);
+  if (hasMtp_) writeState(mtpState_);
+  if (off != src.size()) throw std::logic_error("NemoChonk KV page write byte mismatch");
 }
 
 ops::PreparedInput NemoChonkModel::addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,

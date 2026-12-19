@@ -16,6 +16,7 @@
 #include "ops/Vision.hpp"
 #include "ops/Weights.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -177,8 +178,11 @@ public:
   void restoreState(uint32_t boundary, std::span<const uint8_t> src);
 
   // Paged KV management for Splash's resident server path.
+  [[nodiscard]] uint64_t kvPageBytes() const noexcept { return kvBytesPerPage(); }
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
+  void readPage(uint32_t page, std::span<std::byte> dst) const;
+  void writePage(uint32_t page, std::span<const std::byte> src);
 
   // Asynchronous chunk submission for ResidentDecoder.
   [[nodiscard]] NemoPendingCommand submitChunk(std::span<const uint32_t> tokens, bool computeLogits,

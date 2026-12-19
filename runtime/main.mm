@@ -3,13 +3,19 @@
 #include "LegacyWeightCache.hpp"
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
-#include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
+#include "engine/Cache.hpp"
+#include "engine/CacheDirectory.hpp"
+#include "engine/DiskLabels.hpp"
+#include "engine/FdTransport.hpp"
 #include "engine/Json.hpp"
+#include "engine/KvTier.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
+#import <Foundation/Foundation.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
@@ -21,11 +27,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <limits.h>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -141,6 +150,268 @@ public:
 private:
   IOPMAssertionID assertion_ = kIOPMNullAssertionID;
   bool reported_ = false;
+};
+
+std::string residentCacheNamespace(const std::filesystem::path &targetDir, bool kvFp8, bool hasMtp) {
+  std::vector<std::string> items;
+  std::error_code ec;
+  for (const auto &entry : std::filesystem::directory_iterator(targetDir, ec)) {
+    if (!std::filesystem::is_regular_file(entry.path(), ec) || entry.path().extension() != ".gguf") continue;
+    const auto canon = std::filesystem::weakly_canonical(entry.path(), ec);
+    const uint64_t bytes = std::filesystem::file_size(entry.path(), ec);
+    items.push_back(canon.string() + ":" + std::to_string(bytes));
+  }
+  std::sort(items.begin(), items.end());
+  std::string key = "splash-resident-ssd-v1\n";
+  key += kvFp8 ? "fp8\n" : "bf16\n";
+  key += hasMtp ? "mtp\n" : "no-mtp\n";
+  for (const std::string &item : items) {
+    key += item;
+    key += '\n';
+  }
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH]{};
+  CC_SHA256(key.data(), static_cast<CC_LONG>(key.size()), digest);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(engine::CacheDirectory::kNamespaceDigits);
+  for (size_t i = 0; i < engine::CacheDirectory::kNamespaceDigits / 2; ++i) {
+    hex.push_back(kHex[(digest[i] >> 4) & 0xf]);
+    hex.push_back(kHex[digest[i] & 0xf]);
+  }
+  return hex;
+}
+
+class ResidentKvTier final : public engine::KvTier {
+public:
+  ResidentKvTier(engine::ResidentModel &target, std::shared_ptr<model::SlotFile> file, uint64_t pageBytes)
+      : target_(target), kvFile_(std::move(file)), pageBytes_(pageBytes) {}
+
+  ~ResidentKvTier() override {
+    for (auto &w : writes_) {
+      if (w.io) w.io->drain();
+    }
+    for (auto &r : activeRestores_) {
+      if (r.io) r.io->drain();
+    }
+  }
+
+  [[nodiscard]] kv::Components components() const noexcept override { return kv::componentBit(kv::Component::Base); }
+
+  [[nodiscard]] uint64_t slotBytes(kv::Components parts) const override {
+    return (parts & components()) ? kvFile_->quotaBytesFor(pageBytes_) : 0;
+  }
+
+  [[nodiscard]] bool writable() const noexcept override { return kvFile_->writable(); }
+  [[nodiscard]] bool persistent() const noexcept override { return kvFile_->persistent(); }
+
+  void label(const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts,
+             std::vector<std::byte> bytes) override {
+    if (!(parts & components())) return;
+    const auto disk = std::dynamic_pointer_cast<DiskSlot>(copy);
+    if (!disk || !disk->slot || disk->presenceState == engine::KvDiskSlot::Presence::None) {
+      throw std::logic_error("resident KV copy lacks a slot to label");
+    }
+    kvFile_->label(disk->slot, std::move(bytes));
+  }
+
+  [[nodiscard]] std::shared_ptr<engine::KvDiskSlot> adopt(const model::SlotRecord &record) {
+    auto copy = std::make_shared<DiskSlot>();
+    copy->slot = kvFile_->adopt(record);
+    copy->presenceState = engine::KvDiskSlot::Presence::Landed;
+    return copy;
+  }
+
+  [[nodiscard]] bool canDemote(engine::WriteClass write) const noexcept override {
+    if (!writable() || writes_.size() >= kMaxWrites) return false;
+    const size_t share = write == engine::WriteClass::Reclaim ? kMaxWrites : std::max<size_t>(1, kMaxWrites / 4);
+    size_t active = 0;
+    for (const auto &w : writes_) {
+      if (w.write == write) ++active;
+    }
+    return active < share;
+  }
+
+  [[nodiscard]] bool canRestore() const noexcept override { return activeRestores_.size() < kMaxRestores; }
+
+  [[nodiscard]] std::shared_ptr<engine::KvDiskSlot>
+  acquireSlot(kv::Components parts, model::DiskBudget::Draw draw, std::shared_ptr<engine::KvDiskSlot> into) override {
+    if (!(parts & components())) return into;
+    auto copy = into ? std::dynamic_pointer_cast<DiskSlot>(into) : std::make_shared<DiskSlot>();
+    if (!copy || copy->presenceState != engine::KvDiskSlot::Presence::None) {
+      throw std::logic_error("invalid resident KV slot state for acquireSlot");
+    }
+    auto slot = kvFile_->acquire(pageBytes_, draw);
+    if (!slot) return {};
+    copy->slot = std::move(slot);
+    copy->presenceState = engine::KvDiskSlot::Presence::Writing;
+    return copy;
+  }
+
+  [[nodiscard]] std::unique_ptr<engine::KvTransfer>
+  demote(std::span<const uint32_t> pages, const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts,
+         engine::WriteClass write, std::function<void()> completion) override {
+    if (!(parts & components()) || pages.size() != 1 || !canDemote(write)) return {};
+    const auto disk = std::dynamic_pointer_cast<DiskSlot>(copy);
+    if (!disk || !disk->slot || disk->presenceState != engine::KvDiskSlot::Presence::Writing) {
+      throw std::logic_error("resident KV demote requires writing slot");
+    }
+    for (const auto &w : writes_) {
+      if (w.copy == disk) throw std::logic_error("resident KV slot written twice concurrently");
+    }
+    auto outcome = std::make_shared<Outcome>();
+    auto buf = std::make_shared<std::vector<std::byte>>(pageBytes_);
+    target_.readPage(pages.front(), *buf);
+    auto io = kvFile_->write(disk->slot, {std::span<const std::byte>(*buf)}, std::move(completion));
+    if (!io) return {};
+    writes_.push_back({write, disk, std::move(buf), outcome, std::move(io)});
+    return std::make_unique<Ticket>(std::move(outcome));
+  }
+
+  [[nodiscard]] std::unique_ptr<engine::KvTransfer>
+  restore(const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts, std::span<const uint32_t> pages,
+          std::function<void()> completion) override {
+    if (!(parts & components()) || pages.size() != 1 || !canRestore()) return {};
+    const auto disk = std::dynamic_pointer_cast<DiskSlot>(copy);
+    if (!disk || !disk->slot || disk->presenceState != engine::KvDiskSlot::Presence::Landed) {
+      throw std::logic_error("resident KV restore requires landed slot");
+    }
+    auto outcome = std::make_shared<Outcome>();
+    queued_.push_back({pages.front(), disk->slot, std::move(completion), outcome});
+    return std::make_unique<Ticket>(std::move(outcome));
+  }
+
+  void giveUp(const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts) override {
+    if (!(parts & components())) return;
+    const auto disk = std::dynamic_pointer_cast<DiskSlot>(copy);
+    if (!disk) return;
+    for (const auto &w : writes_) {
+      if (w.copy == disk) throw std::logic_error("resident KV slot released while write in flight");
+    }
+    disk->slot.reset();
+    disk->presenceState = engine::KvDiskSlot::Presence::None;
+  }
+
+  void submitRestores() override {
+    if (queued_.empty()) return;
+    auto remaining = std::make_shared<std::atomic<size_t>>(queued_.size());
+    std::function<void()> batchCompletion = queued_.front().completion;
+    for (auto &q : queued_) {
+      auto buf = std::make_shared<std::vector<std::byte>>(pageBytes_);
+      auto io = kvFile_->read(q.slot, {std::span<std::byte>(*buf)},
+                              [remaining, batchCompletion]() {
+                                if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1 && batchCompletion) {
+                                  batchCompletion();
+                                }
+                              });
+      if (!io) {
+        q.outcome->success = false;
+        q.outcome->ready = true;
+        if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1 && batchCompletion) {
+          batchCompletion();
+        }
+        continue;
+      }
+      activeRestores_.push_back({q.page, q.slot, std::move(buf), std::move(q.outcome), std::move(io)});
+    }
+    queued_.clear();
+  }
+
+  [[nodiscard]] std::shared_ptr<const model::KvCopy> copy(const std::shared_ptr<engine::KvDiskSlot> &) const override {
+    return {};
+  }
+
+  void poll() override {
+    for (size_t i = 0; i < writes_.size();) {
+      Write &w = writes_[i];
+      if (!w.io->ready()) {
+        ++i;
+        continue;
+      }
+      const bool landed = w.io->wait();
+      if (landed && w.copy->slot) {
+        w.copy->presenceState = engine::KvDiskSlot::Presence::Landed;
+      }
+      w.outcome->success = landed;
+      w.outcome->ready = true;
+      writes_.erase(writes_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    for (size_t i = 0; i < activeRestores_.size();) {
+      ActiveRestore &r = activeRestores_[i];
+      if (!r.io->ready()) {
+        ++i;
+        continue;
+      }
+      bool ok = r.io->wait();
+      if (ok) {
+        try {
+          target_.writePage(r.page, *r.buf);
+        } catch (...) {
+          ok = false;
+        }
+      }
+      r.outcome->success = ok;
+      r.outcome->ready = true;
+      activeRestores_.erase(activeRestores_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+  }
+
+private:
+  static constexpr size_t kMaxWrites = 64;
+  static constexpr size_t kMaxRestores = 4096;
+
+  struct DiskSlot final : engine::KvDiskSlot {
+    [[nodiscard]] uint64_t bytes() const noexcept override { return slot ? slot->bytes() : 0; }
+    [[nodiscard]] uint64_t bytes(kv::Component part) const noexcept override {
+      return (part == kv::Component::Base && slot) ? slot->bytes() : 0;
+    }
+    [[nodiscard]] Presence presence(kv::Component part) const noexcept override {
+      return (part == kv::Component::Base && slot) ? presenceState : Presence::None;
+    }
+    std::shared_ptr<model::SlotFile::Slot> slot;
+    Presence presenceState = Presence::None;
+  };
+
+  struct Outcome final {
+    bool ready = false;
+    bool success = false;
+  };
+
+  struct Ticket final : engine::KvTransfer {
+    explicit Ticket(std::shared_ptr<Outcome> outcome) : outcome_(std::move(outcome)) {}
+    [[nodiscard]] bool ready() const noexcept override { return outcome_->ready; }
+    [[nodiscard]] bool finish() override { return outcome_->success; }
+    std::shared_ptr<Outcome> outcome_;
+  };
+
+  struct Write final {
+    engine::WriteClass write;
+    std::shared_ptr<DiskSlot> copy;
+    std::shared_ptr<std::vector<std::byte>> buf;
+    std::shared_ptr<Outcome> outcome;
+    std::shared_ptr<model::SlotFile::Operation> io;
+  };
+
+  struct QueuedRestore final {
+    uint32_t page = 0;
+    std::shared_ptr<model::SlotFile::Slot> slot;
+    std::function<void()> completion;
+    std::shared_ptr<Outcome> outcome;
+  };
+
+  struct ActiveRestore final {
+    uint32_t page = 0;
+    std::shared_ptr<model::SlotFile::Slot> slot;
+    std::shared_ptr<std::vector<std::byte>> buf;
+    std::shared_ptr<Outcome> outcome;
+    std::shared_ptr<model::SlotFile::Operation> io;
+  };
+
+  engine::ResidentModel &target_;
+  std::shared_ptr<model::SlotFile> kvFile_;
+  uint64_t pageBytes_ = 0;
+  std::vector<Write> writes_;
+  std::vector<QueuedRestore> queued_;
+  std::vector<ActiveRestore> activeRestores_;
 };
 
 void printUsage(std::string_view executable) {
@@ -369,8 +640,95 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   }
   governor.ledger().close(claim);
 
+  std::unique_ptr<engine::CacheDirectory> cacheDir;
+  std::shared_ptr<model::DiskBudget> diskBudget;
+  std::shared_ptr<model::SlotFile> kvFile;
+  std::shared_ptr<model::SlotFile> stateFile;
+  std::unique_ptr<ResidentKvTier> kvTier;
+  const uint64_t diskQuota = resources.cacheDisk.automatic ? (uint64_t{10} << 30) : resources.cacheDisk.bytes;
+  if (diskQuota > 0) {
+    diskBudget = std::make_shared<model::DiskBudget>(diskQuota);
+    if (resources.cacheDiskWritesPerDay > 0) {
+      diskBudget->setWriteBudget(resources.cacheDiskWritesPerDay);
+    }
+    const uint64_t kvPageBytes = target->kvPageBytes();
+    const uint64_t kvSlotBytes = model::SlotFile::slotBytesFor(kvPageBytes);
+    const uint64_t stateBytes = target->stateSnapshotBytes();
+    const uint64_t stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes);
+    if (resources.persistentCache && !resources.cacheRoot.empty()) {
+      try {
+        const std::string cacheNs =
+            residentCacheNamespace(resources.modelRoot / "target", kvFp8, target->hasMtp());
+        const bool madeRoot = !std::filesystem::exists(resources.cacheRoot);
+        cacheDir = engine::CacheDirectory::open(resources.cacheRoot, cacheNs, std::chrono::seconds(20),
+                                                resources.cancelled);
+        if (madeRoot && std::filesystem::exists(resources.cacheRoot)) {
+          NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:resources.cacheRoot.c_str()]
+                                  isDirectory:YES];
+          [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+        }
+        if (cacheDir) {
+          const std::vector<std::byte> tag(reinterpret_cast<const std::byte *>(cacheNs.data()),
+                                           reinterpret_cast<const std::byte *>(cacheNs.data()) + cacheNs.size());
+          kvFile = std::make_shared<model::SlotFile>(
+              kvSlotBytes, diskBudget,
+              model::SlotFile::Persistence{cacheDir->kvSlots(), cacheDir->kvRecords(), tag,
+                                           engine::kvSlotLabelBytes(false)});
+          stateFile = std::make_shared<model::SlotFile>(
+              stateSlotBytes, diskBudget,
+              model::SlotFile::Persistence{cacheDir->stateSlots(), cacheDir->stateRecords(), tag,
+                                           sizeof(engine::StateLabel)});
+        } else {
+          logLine("Persistent cache is in use by another process; using a temporary SSD cache.");
+        }
+      } catch (const std::exception &error) {
+        logLine("Persistent cache disabled (" + std::string(error.what()) + "); using a temporary SSD cache.");
+        cacheDir.reset();
+        kvFile.reset();
+        stateFile.reset();
+      }
+    }
+    if (!kvFile || !stateFile) {
+      kvFile = std::make_shared<model::SlotFile>(kvSlotBytes, diskBudget);
+      stateFile = std::make_shared<model::SlotFile>(stateSlotBytes, diskBudget);
+    }
+    target->setStateFile(stateFile);
+    kvTier = std::make_unique<ResidentKvTier>(*target, kvFile, kvPageBytes);
+    logLine("SSD cache: up to " + std::to_string(diskQuota >> 30) + " GiB" +
+            (resources.cacheDiskWritesPerDay
+                 ? " (" + std::to_string(resources.cacheDiskWritesPerDay >> 30) + " GiB/day writes)"
+                 : "") +
+            (cacheDir ? ", persistent on" : ", temporary"));
+  }
+
   KvPool pool(*target, target->pageCount());
-  Cache cache(pool, nullptr, {});
+  Cache cache(pool, kvTier.get(), diskBudget);
+  cache.sparseHistory(resources.cacheHistorySpacingTokens);
+  if (cacheDir) {
+    if (!cacheDir->coldReason().empty()) {
+      logLine("Persistent cache emptied: " + cacheDir->coldReason() + ".");
+    }
+    std::vector<PersistedKv> blocks;
+    blocks.reserve(kvFile->records().size());
+    for (const model::SlotRecord &record : kvFile->records()) {
+      blocks.push_back({record.label,
+                        [&kvTier, record](std::shared_ptr<KvDiskSlot>) { return kvTier->adopt(record); },
+                        kv::Component::Base});
+    }
+    std::vector<PersistedState> states;
+    states.reserve(stateFile->records().size());
+    for (const model::SlotRecord &record : stateFile->records()) {
+      states.push_back({record.label,
+                        [&target, record](uint32_t tokens) { return target->adoptState(record, tokens); }});
+    }
+    const CacheAdoption adoption = cache.adopt(std::move(blocks), std::move(states));
+    kvFile->finishAdoption();
+    stateFile->finishAdoption();
+    logLine("Persistent cache " + cacheDir->path().string() + ": took back " + std::to_string(adoption.states) +
+            " restore points over " + std::to_string(adoption.blocks) + " KV blocks (" +
+            std::to_string(adoption.bytes >> 20) + " MiB).");
+  }
+
   core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000.0};
@@ -419,9 +777,63 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                       .vocabularySize = core.vocabularySize,
                       .stopTokens = {2},
                       .maskRows = 1});
+  std::mutex probationMu;
+  std::condition_variable probationCv;
+  bool probationStop = false;
+  std::thread probationThread;
+  if (cacheDir) {
+    cacheDir->beginServing();
+    probationThread = std::thread([&] {
+      std::unique_lock lock(probationMu);
+      if (probationCv.wait_until(lock, AwakeClock::now() + std::chrono::seconds(60),
+                                 [&] { return probationStop; })) {
+        return;
+      }
+      try {
+        cacheDir->endProbation();
+      } catch (...) {
+      }
+    });
+  }
   const auto exit = transport.run(loop);
-  if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
+  if (probationThread.joinable()) {
+    {
+      std::lock_guard lock(probationMu);
+      probationStop = true;
+    }
+    probationCv.notify_all();
+    probationThread.join();
+  }
+  if (cacheDir && loop.engineHealthy() && backend.healthy()) {
+    const bool flushed = transport.runFlush(loop, kFlushBudget);
+    if (!loop.engineHealthy()) {
+      writeStderrLine("error: the engine failed while it saved its newest restore points (" +
+                      loop.engineFailure() + ")");
+    } else {
+      if (!flushed)
+        logLine("Persistent cache: stopping before every newest restore point reached the disk.");
+      const auto drainEnd = AwakeClock::now() + supervision::kDrain;
+      cache.closePersistentTier(drainEnd);
+      kvFile->seal(drainEnd);
+      stateFile->seal(drainEnd);
+      const auto kvSync = kvFile->synchronize({});
+      const auto stSync = stateFile->synchronize({});
+      if (kvSync->wait() && stSync->wait()) {
+        cacheDir->close();
+      }
+    }
+  }
+  if (!loop.engineHealthy()) {
+    if (cacheDir) {
+      try {
+        cacheDir->engineFailed();
+      } catch (...) {
+      }
+    }
+    writeStderrLine("error: " + loop.engineFailure());
+  }
   if (!backend.healthy()) _exit(static_cast<int>(exit));
+  target->setStateFile({});
   backend.stop();
   return static_cast<int>(exit);
 }
