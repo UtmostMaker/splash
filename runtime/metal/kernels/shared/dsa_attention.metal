@@ -166,7 +166,8 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
   const uint r = group.y;
   if (r >= p.q_rows) return;
   const uint pos = p.first_pos + r;
-  if (pos + 1u <= p.top_k) return;
+  const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
+  if (valid_keys <= p.top_k) return;
 
   const uint s_base = group.x * 128u + sg * 32u;
   if (s_base >= p.kv_len) return;
@@ -189,7 +190,7 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
 
   for (uint j = 0u; j < limit; ++j) {
     const uint s = s_base + j;
-    if (s > pos) {
+    if (s < p.min_pos || s > pos) {
       if (lane == 0u) dst_row[s] = -INFINITY;
       continue;
     }
@@ -533,7 +534,8 @@ kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
   const uint r = grid_pos.y;
   if (r >= p.q_rows || group >= p.groups) return;
   const uint n = p.first_pos + r + 1u;
-  if (n <= p.top_k) return;
+  const uint valid_keys = (n > p.min_pos) ? (n - p.min_pos) : 0u;
+  if (valid_keys <= p.top_k) return;
 
   device const float *row_scores = scores + ulong(r) * p.score_stride;
   device atomic_uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
@@ -637,7 +639,8 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
   const uint r = grid_pos.y;
   if (r >= p.q_rows) return;
   const uint n = p.first_pos + r + 1u;
-  if (n <= p.top_k) return;
+  const uint valid_keys = (n > p.min_pos) ? (n - p.min_pos) : 0u;
+  if (valid_keys <= p.top_k) return;
 
   device uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
 
@@ -701,7 +704,8 @@ kernel void nemo_dsa_topk_decode_count(device const float *scores [[buffer(0)]],
   const uint r = grid_pos.y;
   if (r >= p.q_rows || group >= p.groups) return;
   const uint n = p.first_pos + r + 1u;
-  if (n <= p.top_k) return;
+  const uint valid_keys = (n > p.min_pos) ? (n - p.min_pos) : 0u;
+  if (valid_keys <= p.top_k) return;
 
   device const float *row_scores = scores + ulong(r) * p.score_stride;
   device uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
@@ -755,7 +759,8 @@ kernel void nemo_dsa_topk_decode_scatter(device const float *scores [[buffer(0)]
   const uint r = grid_pos.y;
   if (r >= p.q_rows || group >= p.groups) return;
   const uint n = p.first_pos + r + 1u;
-  if (n <= p.top_k) return;
+  const uint valid_keys = (n > p.min_pos) ? (n - p.min_pos) : 0u;
+  if (valid_keys <= p.top_k) return;
 
   device const float *row_scores = scores + ulong(r) * p.score_stride;
   device const uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
@@ -866,8 +871,9 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
   if (r >= p.q_rows) return;
   const uint tid = sg * 32 + lane;
   const uint pos = p.first_pos + r;
-  const bool sparse = (pos + 1) > p.top_k;
-  const uint total_keys = sparse ? p.top_k : (pos + 1);
+  const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
+  const bool sparse = valid_keys > p.top_k;
+  const uint total_keys = sparse ? p.top_k : valid_keys;
   device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
 
@@ -1050,6 +1056,7 @@ inline void dsa_load_kv_tile(device const uchar *k_cache,
                              device const uint *row_topk,
                              device const uint *page_table,
                              bool sparse,
+                             uint min_pos,
                              uint tile_start,
                              uint tile_len,
                              uint tid,
@@ -1060,7 +1067,7 @@ inline void dsa_load_kv_tile(device const uchar *k_cache,
     const uint j = elem >> 6;
     const uint vec = elem & 63u;
     if (j < tile_len) {
-      const uint log_pos = sparse ? row_topk[tile_start + j] : (tile_start + j);
+      const uint log_pos = sparse ? row_topk[tile_start + j] : (min_pos + tile_start + j);
       const ulong src_pos = dsa_phys_pos(page_table, log_pos);
       const uint half_d = vec >> 5;
       const uint k_packed = reinterpret_cast<device const uint *>(k_cache + src_pos * 256u)[vec];
@@ -1098,8 +1105,9 @@ kernel void nemo_dsa_mqa_decode_split(device const bfloat *qkv [[buffer(0)]],
   const uint h = sg;
   const uint tid = sg * 32 + lane;
   const uint pos = p.first_pos + r;
-  const bool sparse = (pos + 1) > p.top_k;
-  const uint total_keys = sparse ? p.top_k : (pos + 1);
+  const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
+  const bool sparse = valid_keys > p.top_k;
+  const uint total_keys = sparse ? p.top_k : valid_keys;
   device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
 
   const uint chunk = (total_keys + p.splits - 1) / p.splits;
@@ -1131,8 +1139,8 @@ kernel void nemo_dsa_mqa_decode_split(device const bfloat *qkv [[buffer(0)]],
 
   for (uint tile_start = k_begin; tile_start < k_end; tile_start += 16) {
     const uint tile_len = min(16u, k_end - tile_start);
-    dsa_load_kv_tile(k_cache, k_scales, v_cache, v_scales, row_topk, page_table, sparse, tile_start, tile_len, tid, kt,
-                     vt);
+    dsa_load_kv_tile(k_cache, k_scales, v_cache, v_scales, row_topk, page_table, sparse, p.min_pos, tile_start,
+                     tile_len, tid, kt, vt);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint j = 0; j < tile_len; ++j) {
@@ -1259,7 +1267,8 @@ kernel void nemo_dsa_indexer_scores_bf16(device const bfloat *iq [[buffer(0)]],
   const uint r = group.y;
   if (r >= p.q_rows) return;
   const uint pos = p.first_pos + r;
-  if (pos + 1 <= p.top_k) return;
+  const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
+  if (valid_keys <= p.top_k) return;
 
   const uint s_base = group.x * 128u + sg * 32u;
   if (s_base >= p.kv_len) return;
@@ -1282,7 +1291,7 @@ kernel void nemo_dsa_indexer_scores_bf16(device const bfloat *iq [[buffer(0)]],
 
   for (uint j = 0; j < limit; ++j) {
     const uint s = s_base + j;
-    if (s > pos) {
+    if (s < p.min_pos || s > pos) {
       if (lane == 0) dst_row[s] = -INFINITY;
       continue;
     }
@@ -1442,8 +1451,9 @@ kernel void nemo_dsa_mqa_prefill_bf16(device const bfloat *qkv [[buffer(0)]],
   if (r >= p.q_rows) return;
   const uint tid = sg * 32 + lane;
   const uint pos = p.first_pos + r;
-  const bool sparse = (pos + 1) > p.top_k;
-  const uint total_keys = sparse ? p.top_k : (pos + 1);
+  const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
+  const bool sparse = valid_keys > p.top_k;
+  const uint total_keys = sparse ? p.top_k : valid_keys;
   device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
 
@@ -1604,6 +1614,7 @@ inline void dsa_load_kv_tile_bf16(device const bfloat *k_cache,
                              device const uint *row_topk,
                              device const uint *page_table,
                              bool sparse,
+                             uint min_pos,
                              uint tile_start,
                              uint tile_len,
                              uint tid,
@@ -1614,7 +1625,7 @@ inline void dsa_load_kv_tile_bf16(device const bfloat *k_cache,
     const uint j = elem >> 6;
     const uint vec = elem & 63u;
     if (j < tile_len) {
-      const uint log_pos = sparse ? row_topk[tile_start + j] : (tile_start + j);
+      const uint log_pos = sparse ? row_topk[tile_start + j] : (min_pos + tile_start + j);
       const ulong src_pos = dsa_phys_pos(page_table, log_pos);
       kt[elem] = *reinterpret_cast<device const bfloat4 *>(k_cache + src_pos * 256 + vec * 4);
       vt[elem] = *reinterpret_cast<device const bfloat4 *>(v_cache + src_pos * 256 + vec * 4);
@@ -1645,8 +1656,9 @@ kernel void nemo_dsa_mqa_decode_split_bf16(device const bfloat *qkv [[buffer(0)]
   const uint h = sg;
   const uint tid = sg * 32 + lane;
   const uint pos = p.first_pos + r;
-  const bool sparse = (pos + 1) > p.top_k;
-  const uint total_keys = sparse ? p.top_k : (pos + 1);
+  const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
+  const bool sparse = valid_keys > p.top_k;
+  const uint total_keys = sparse ? p.top_k : valid_keys;
   device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
 
   const uint chunk = (total_keys + p.splits - 1) / p.splits;
@@ -1678,7 +1690,7 @@ kernel void nemo_dsa_mqa_decode_split_bf16(device const bfloat *qkv [[buffer(0)]
 
   for (uint tile_start = k_begin; tile_start < k_end; tile_start += 16) {
     const uint tile_len = min(16u, k_end - tile_start);
-    dsa_load_kv_tile_bf16(k_cache, v_cache, row_topk, page_table, sparse, tile_start, tile_len, tid, kt, vt);
+    dsa_load_kv_tile_bf16(k_cache, v_cache, row_topk, page_table, sparse, p.min_pos, tile_start, tile_len, tid, kt, vt);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint j = 0; j < tile_len; ++j) {

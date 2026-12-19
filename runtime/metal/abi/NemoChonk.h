@@ -42,6 +42,18 @@ typedef struct {
 } NemoArgmaxParams;
 
 typedef struct {
+  uint32_t vocab;
+  uint32_t row;
+  uint32_t groups;
+} NemoArgmaxFinishParams;
+
+typedef struct {
+  uint32_t count;
+  uint32_t skip;
+  uint32_t width;
+} NemoMtpPackParams;
+
+typedef struct {
   uint32_t rows;
   uint32_t hidden_size;
   uint32_t routes_per_row;
@@ -97,6 +109,7 @@ typedef struct {
   uint32_t score_stride;
   uint32_t iw_stride;
   float weight_scale;
+  uint32_t min_pos;
 } NemoDsaIndexerParams;
 
 typedef struct {
@@ -107,6 +120,7 @@ typedef struct {
   uint32_t q_rows;
   uint32_t score_stride;
   uint32_t scratch_stride;
+  uint32_t min_pos;
 } NemoDsaTopkPassParams;
 
 typedef struct {
@@ -119,6 +133,7 @@ typedef struct {
   uint32_t q_stride;
   uint32_t splits;
   float attn_scale;
+  uint32_t min_pos;
 } NemoDsaMqaParams;
 
 #ifdef __cplusplus

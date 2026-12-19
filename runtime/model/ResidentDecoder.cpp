@@ -163,6 +163,26 @@ struct ResidentDecoder::Sequence final {
   std::unordered_map<uint32_t, uint32_t> counts;
   std::optional<uint32_t> pendingToken;
   bool gpuArgmaxValid = false;
+  double mtpAcceptEma = 0.55;
+  uint32_t mtpProbeCounter = 0;
+
+  uint32_t chooseMtpDepth(uint32_t maxFit) noexcept {
+    if (maxFit == 0u) return 0u;
+    if (mtpAcceptEma < 0.30) {
+      if (++mtpProbeCounter < 16u) return 0u;
+      mtpProbeCounter = 0u;
+      return 1u;
+    }
+    const uint32_t target = (mtpAcceptEma >= 0.70) ? 2u : 1u;
+    return std::min(target, maxFit);
+  }
+
+  void recordMtpOutcome(uint32_t drafted, uint32_t acceptedDraft) noexcept {
+    if (drafted == 0u) return;
+    const double rate = static_cast<double>(acceptedDraft) / static_cast<double>(drafted);
+    mtpAcceptEma = 0.8 * mtpAcceptEma + 0.2 * rate;
+    if (mtpAcceptEma >= 0.30) mtpProbeCounter = 0u;
+  }
 
   bool budgetNear(uint32_t lookahead = 0) const noexcept {
     return thinking && budget && generated + lookahead >= budget->tokens;
@@ -298,7 +318,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
 ResidentDecoder::~ResidentDecoder() = default;
 
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
-  return form == kv::PageForm::Full ? NemoChonkModel::pageBytes(kvFormat_) : 0;
+  return form == kv::PageForm::Full ? model_.kvBytesPerPage() : 0;
 }
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {
@@ -366,6 +386,8 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.limit = request.maxNewTokens;
   sequence.gpuArgmaxValid = false;
   sequence.pendingToken.reset();
+  sequence.mtpAcceptEma = 0.55;
+  sequence.mtpProbeCounter = 0;
   if (request.prompt.size() > sequence.lookup.tokens().size()) {
     sequence.lookup.append(request.prompt.subspan(sequence.lookup.tokens().size()));
   }
@@ -521,9 +543,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           static_cast<uint32_t>(std::min<uint64_t>({pageCap, model_.options().maxSeqLen, UINT32_MAX}));
       const uint32_t availAfterAnchor = (maxEndPos > curPos + 1u) ? (maxEndPos - curPos - 1u) : 0u;
       const uint32_t remGenAfterAnchor = s.limit - s.generated;
+      const bool canSpeculate =
+          !s.constrained && s.scoreTokens.empty() && !s.budgetNear(1u) && remGenAfterAnchor >= 2u;
       uint32_t maxProps = 0u;
-      if (!s.constrained && s.scoreTokens.empty() && !s.budgetNear(1u) && remGenAfterAnchor >= 2u &&
-          availAfterAnchor >= 2u && s.lookup.match().length >= 6u) {
+      if (canSpeculate && availAfterAnchor >= 2u && s.lookup.match().length >= 6u) {
         maxProps = std::min({7u, remGenAfterAnchor - 1u, availAfterAnchor});
       }
 
@@ -537,13 +560,12 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
       }
 
-      if (props.size() >= 2u) {
-        std::vector<uint32_t> verifyTokens;
-        verifyTokens.reserve(1u + props.size());
-        verifyTokens.push_back(*token);
-        verifyTokens.insert(verifyTokens.end(), props.begin(), props.end());
-        const uint32_t totalRows = static_cast<uint32_t>(verifyTokens.size());
-        std::vector<uint32_t> allowMasks(totalRows, s.allowMask());
+      const uint32_t maxMtpFit = std::min({3u, remGenAfterAnchor - 1u, availAfterAnchor});
+      const uint32_t mtpDepth =
+          (props.size() < 2u && canSpeculate && model_.hasMtp() && curPos >= 1u) ? s.chooseMtpDepth(maxMtpFit) : 0u;
+
+      if (props.size() >= 2u || mtpDepth >= 1u) {
+        const uint32_t totalRows = mtpDepth > 0u ? (1u + mtpDepth) : static_cast<uint32_t>(1u + props.size());
         std::vector<std::pair<uint32_t, std::shared_ptr<NemoStateSlot>>> capSlots;
         for (const auto &cap : item.stateCaptures) {
           const auto *res = dynamic_cast<const NemoStateReservation *>(cap.reservation.get());
@@ -554,9 +576,24 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
         s.gpuArgmaxValid = true;
         step->verifyPending = true;
-        step->pending = model_.submitVerify(verifyTokens, item.pageTable, allowMasks, std::move(completion));
-        step->finish = [this, &s, curPos, props = std::move(props), capSlots = std::move(capSlots),
+        if (mtpDepth > 0u) {
+          step->pending = model_.submitVerifyMtp(*token, mtpDepth, item.pageTable, s.allowMask(), std::move(completion));
+        } else {
+          std::vector<uint32_t> verifyTokens;
+          verifyTokens.reserve(totalRows);
+          verifyTokens.push_back(*token);
+          verifyTokens.insert(verifyTokens.end(), props.begin(), props.end());
+          std::vector<uint32_t> allowMasks(totalRows, s.allowMask());
+          step->pending = model_.submitVerify(verifyTokens, item.pageTable, allowMasks, std::move(completion));
+        }
+        step->finish = [this, &s, curPos, props = std::move(props), mtpDepth, capSlots = std::move(capSlots),
                         pickToken](ModelStepResult &r) mutable {
+          if (mtpDepth > 0u) {
+            props.reserve(mtpDepth);
+            for (uint32_t j = 0; j < mtpDepth; ++j) {
+              props.push_back(model_.draftedToken(j));
+            }
+          }
           r.draftedTokens = static_cast<uint32_t>(props.size());
           uint32_t accepted = 1u;
           bool stopEarly = false;
@@ -594,6 +631,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             } else {
               s.pendingToken = *bonus;
             }
+          }
+          if (mtpDepth > 0u) {
+            s.recordMtpOutcome(mtpDepth, r.acceptedDraftTokens);
           }
           for (auto &[boundary, slot] : capSlots) {
             if (boundary > curPos && boundary <= curPos + accepted) {

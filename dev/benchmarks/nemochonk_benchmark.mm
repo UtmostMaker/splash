@@ -479,6 +479,135 @@ bool runVerifyTest(NemoChonkModel &model) {
   return allOk;
 }
 
+bool runMtpBench(NemoChonkModel &model, const std::vector<uint32_t> &benchPrompt) {
+  if (!model.hasMtp()) {
+    std::printf("\n=== MTP BENCH === SKIPPED (hasMtp == false)\n");
+    return true;
+  }
+  std::printf("\n=== MTP BENCH ===\n");
+  bool allOk = true;
+  const std::vector<uint32_t> ctxSizes{200u, 600u, 2040u, 2060u, 3072u};
+  constexpr uint32_t kGenTokens = 64u;
+  constexpr uint32_t kRepeats = 3u;
+
+  for (uint32_t ctxLen : ctxSizes) {
+    if (ctxLen + kGenTokens + 16u > model.options().maxSeqLen) continue;
+    const bool usingReal = benchPrompt.size() >= ctxLen;
+    std::vector<uint32_t> prompt(ctxLen);
+    if (usingReal) {
+      prompt.assign(benchPrompt.begin(), benchPrompt.begin() + ctxLen);
+    } else {
+      for (uint32_t i = 0; i < ctxLen; ++i) {
+        prompt[i] = 2000u + ((i * 7919u + (i >> 3) * 131u) % 6000u);
+      }
+    }
+    model.reset();
+    (void)model.prefill(prompt);
+    uint32_t seedTok = model.argmaxToken();
+    for (uint32_t w = 0; w < 16u; ++w) {
+      (void)model.decode(seedTok);
+      seedTok = model.argmaxToken();
+    }
+    const uint32_t basePos = model.length();
+    std::vector<uint8_t> snap(model.stateSnapshotBytes());
+    model.captureState(snap);
+
+    // Warmup MTP verify pipeline on throwaway step before timing.
+    {
+      auto cmd = model.submitVerifyMtp(seedTok, 2u, {}, ~0u);
+      model.finishVerify(cmd);
+      model.commitVerify(1u);
+    }
+
+    std::printf("\n  Context P=%u [%s] (generating %u greedy tokens):\n",
+                basePos, usingReal ? "tekken" : "synth", kGenTokens);
+    std::vector<uint32_t> refSeq;
+
+    for (uint32_t depth = 0; depth <= 3u; ++depth) {
+      std::vector<double> wallMs;
+      double lastAcceptRate = 0.0;
+      double lastCycleAcc = 1.0;
+      uint32_t exactMatches = 0;
+
+      for (uint32_t r = 0; r < kRepeats; ++r) {
+        model.restoreState(basePos, snap);
+        uint32_t tok = seedTok;
+        uint32_t emitted = 0;
+        uint32_t draftedTotal = 0;
+        uint32_t acceptedDraft = 0;
+        uint32_t cycles = 0;
+        std::vector<uint32_t> seq;
+        seq.reserve(kGenTokens);
+
+        const auto t0 = Clock::now();
+        if (depth == 0u) {
+          for (uint32_t s = 0; s < kGenTokens; ++s) {
+            (void)model.decode(tok);
+            seq.push_back(tok);
+            tok = model.argmaxTokenAt(0);
+          }
+          emitted = kGenTokens;
+          cycles = kGenTokens;
+        } else {
+          while (emitted < kGenTokens) {
+            auto cmd = model.submitVerifyMtp(tok, depth, {}, ~0u);
+            model.finishVerify(cmd);
+            draftedTotal += depth;
+            seq.push_back(tok);
+            uint32_t accepted = 1u;
+            uint32_t nextAnchor = UINT32_MAX;
+            bool stopCycle = false;
+            for (uint32_t j = 0; j < depth; ++j) {
+              const uint32_t next = model.argmaxTokenAt(j);
+              if (next != model.draftedToken(j)) {
+                nextAnchor = next;
+                stopCycle = true;
+                break;
+              }
+              if (emitted + accepted >= kGenTokens) {
+                stopCycle = true;
+                break;
+              }
+              seq.push_back(next);
+              ++accepted;
+              ++acceptedDraft;
+            }
+            if (!stopCycle) {
+              nextAnchor = model.argmaxTokenAt(depth);
+            }
+            model.commitVerify(accepted);
+            emitted += accepted;
+            tok = nextAnchor;
+            ++cycles;
+          }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        wallMs.push_back(ms);
+
+        if (r == 0u) {
+          if (depth == 0u) {
+            refSeq = seq;
+            exactMatches = kGenTokens;
+          } else {
+            for (size_t i = 0; i < std::min(seq.size(), refSeq.size()); ++i) {
+              if (seq[i] == refSeq[i]) ++exactMatches;
+            }
+          }
+          lastAcceptRate = draftedTotal ? (100.0 * double(acceptedDraft) / double(draftedTotal)) : 0.0;
+          lastCycleAcc = cycles ? (double(emitted) / double(cycles)) : 1.0;
+        }
+      }
+      const double medMs = medianOf(wallMs);
+      const double tokPerSec = (double(kGenTokens) * 1000.0) / medMs;
+      const double msPerTok = medMs / double(kGenTokens);
+      if (depth == 1u && exactMatches != kGenTokens) allOk = false;
+      std::printf("    depth=%u: %.2f tok/s (%.2f ms/tok) | accept=%.1f%% avg_step=%.2f | parity=%u/%u\n",
+                  depth, tokPerSec, msPerTok, lastAcceptRate, lastCycleAcc, exactMatches, kGenTokens);
+    }
+  }
+  return allOk;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -492,11 +621,12 @@ int main(int argc, char **argv) {
       }
       const std::string metallibPath = argv[1];
       const std::string ggufPath = argv[2];
-      std::string parityPath, benchPath, outPath;
+      std::string parityPath, benchPath, mtpPromptsPath, outPath;
       uint32_t repeats = 3;
       uint32_t nPredict = 128;
       bool doProfile = false;
       bool doVerifyTest = false;
+      bool doMtpBench = false;
       NemoChonkOptions opts{};
 
       for (int i = 3; i < argc; ++i) {
@@ -537,6 +667,8 @@ int main(int argc, char **argv) {
           opts.aneMinRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--profile") doProfile = true;
         else if (arg == "--verify-test") doVerifyTest = true;
+        else if (arg == "--mtp-bench") doMtpBench = true;
+        else if (arg == "--mtp-prompts" && i + 1 < argc) mtpPromptsPath = argv[++i];
         else {
           std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
           return 2;
@@ -572,6 +704,15 @@ int main(int argc, char **argv) {
       }
       if (doVerifyTest) {
         if (!runVerifyTest(model)) exitCode = 1;
+      }
+      if (doMtpBench) {
+        std::vector<uint32_t> mtpPrompt;
+        const std::string &srcPath = !mtpPromptsPath.empty() ? mtpPromptsPath : benchPath;
+        if (!srcPath.empty()) {
+          NSDictionary *p = loadJsonFile(srcPath);
+          mtpPrompt = readTokenArray(p[@"6000"]);
+        }
+        if (!runMtpBench(model, mtpPrompt)) exitCode = 1;
       }
       if (doProfile) {
         std::vector<uint32_t> profPrompt;

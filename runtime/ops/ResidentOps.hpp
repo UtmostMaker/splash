@@ -61,6 +61,23 @@ void addDsaWriteCache(metal::CommandGraph &graph, const metal::MetalBuffer &qkv,
 void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, const metal::MetalBuffer &weight,
                   const metal::MetalBuffer &bias, const metal::MetalBuffer &out, const NemoNormParams &params);
 
+void addRmsNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, const metal::MetalBuffer &weight,
+                const metal::MetalBuffer &out, const NemoNormParams &params);
+
+void addBf16AddInplace(metal::CommandGraph &graph, const metal::MetalBuffer &dst, const metal::MetalBuffer &src,
+                       uint64_t count);
+
+void addMtpPairNorm(metal::CommandGraph &graph, const metal::MetalBuffer &emb, const metal::MetalBuffer &hidden,
+                    const metal::MetalBuffer &eNorm, const metal::MetalBuffer &hNorm, const metal::MetalBuffer &dst,
+                    const NemoNormParams &params);
+
+void addArgmaxFinish(metal::CommandGraph &graph, const metal::MetalBuffer &partials, const metal::MetalBuffer &outToken,
+                     uint32_t vocab, uint32_t row, uint32_t groups);
+
+void addPackMtpCache(metal::CommandGraph &graph, const metal::MetalBuffer &srcTokens, const metal::MetalBuffer &readouts,
+                     const metal::MetalBuffer &prevReadout, const metal::MetalBuffer &dstTokens,
+                     const metal::MetalBuffer &dstHidden, const NemoMtpPackParams &params);
+
 void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
                         const metal::MetalBuffer &ikScales, const metal::MetalBuffer &iw,
                         const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,

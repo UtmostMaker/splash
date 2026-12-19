@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -30,8 +31,8 @@ constexpr uint64_t kAlign = 256;
 constexpr uint32_t kMaxDecodeSplits = 32;
 constexpr uint32_t kDsaDecodeRowCutoff = 32;
 constexpr uint32_t kArgmaxGroups = 32;
-constexpr uint64_t kBaseBytesGpu = (50ULL << 30) + (521ULL << 20);
-constexpr uint64_t kBaseBytesAne = (53ULL << 30) + (930ULL << 20);
+constexpr uint64_t kBaseBytesGpu = (51ULL << 30) + (460ULL << 20);
+constexpr uint64_t kBaseBytesAne = (54ULL << 30) + (870ULL << 20);
 constexpr uint64_t kAutoContextReserve = 1ULL << 30;
 
 bool envDisables(const char *name) noexcept {
@@ -243,6 +244,7 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
   opts.kvFormat = format;
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
+  opts.enableMtp = !envDisables("SPLASH_NEMO_MTP");
   return opts;
 }
 
@@ -310,6 +312,28 @@ std::vector<std::filesystem::path> NemoChonkModel::findGgufsInDirectory(const st
   return ggufs;
 }
 
+std::optional<std::filesystem::path> NemoChonkModel::findMtpGgufInDirectory(const std::filesystem::path &path) {
+  std::error_code ec;
+  const std::filesystem::path baseDir = std::filesystem::is_regular_file(path, ec) ? path.parent_path() : path;
+  for (const auto &dir : {baseDir, baseDir / "predictor", baseDir.parent_path() / "predictor"}) {
+    if (!std::filesystem::is_directory(dir, ec)) continue;
+    std::vector<std::filesystem::path> found;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (!std::filesystem::is_regular_file(entry.path(), ec) || entry.path().extension() != ".gguf") continue;
+      std::string name = entry.path().filename().string();
+      for (char &c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (name.rfind("mtp-", 0) == 0 || name == "mtp.gguf") {
+        found.push_back(entry.path());
+      }
+    }
+    if (!found.empty()) {
+      std::sort(found.begin(), found.end());
+      return found.front();
+    }
+  }
+  return std::nullopt;
+}
+
 bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept {
   try {
     const auto ggufPaths = findGgufsInDirectory(targetDir);
@@ -357,7 +381,9 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
-  loadWeights(findGgufsInDirectory(ggufPath));
+  const auto ggufPaths = findGgufsInDirectory(ggufPath);
+  modelSourcePath_ = ggufPath;
+  loadWeights(ggufPaths);
   allocateStateAndScratch();
   initAneMixer();
   initAneFfn();
@@ -703,6 +729,126 @@ void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufP
   gdpStates_.resize(nextGdp);
   gdpVerifySnaps_.resize(nextGdp);
   dsaStates_.resize(nextDsa);
+  loadMtpWeights();
+}
+
+void NemoChonkModel::loadMtpWeights() {
+  hasMtp_ = false;
+  if (!options_.enableMtp) return;
+  const auto mtpPath = findMtpGgufInDirectory(modelSourcePath_);
+  if (!mtpPath) return;
+
+  try {
+    OpenGguf mtpOpen({*mtpPath});
+    const GgufFile &mf = mtpOpen.file();
+    const std::string p = "blk.40.";
+    if (!mf.find(p + "nextn.eh_proj.weight")) {
+      logWarning("NemoChonk MTP skipped (missing blk.40.nextn.eh_proj.weight in ", mtpPath->filename().string(), ")");
+      return;
+    }
+
+    ImagePacker lp;
+    const auto enormS = lp.addCopy(mf, mf.require(p + "nextn.enorm.weight"));
+    const auto hnormS = lp.addCopy(mf, mf.require(p + "nextn.hnorm.weight"));
+    const auto sharedHeadNormS = lp.addCopy(mf, mf.require(p + "nextn.shared_head_norm.weight"));
+    const GgufTensor &ehT = mf.require(p + "nextn.eh_proj.weight");
+    const std::array<const GgufTensor *, 1> ehSrc{&ehT};
+    const auto ehProjS = lp.addRepack(mf, ehSrc);
+
+    const auto attnNormS = lp.addCopy(mf, mf.require(p + "attn_norm.weight"));
+    const GgufTensor &wq = mf.require(p + "attn_q.weight");
+    const GgufTensor &wk = mf.require(p + "attn_k.weight");
+    const GgufTensor &wv = mf.require(p + "attn_v.weight");
+    const std::array<const GgufTensor *, 3> qkvSrc{&wq, &wk, &wv};
+    const auto dsaQkvS = lp.addRepack(mf, qkvSrc);
+
+    const GgufTensor &woT = mf.require(p + "attn_output.weight");
+    const std::array<const GgufTensor *, 1> woSrc{&woT};
+    const auto dsaWoS = lp.addRepack(mf, woSrc);
+
+    const GgufTensor &iqbT = mf.require(p + "indexer.attn_q_b.weight");
+    const std::array<const GgufTensor *, 1> iqbSrc{&iqbT};
+    const auto idxQBS = lp.addRepack(mf, iqbSrc);
+
+    const GgufTensor &ikT = mf.require(p + "indexer.attn_k.weight");
+    const std::array<const GgufTensor *, 1> ikSrc{&ikT};
+    const auto idxKS = lp.addRepack(mf, ikSrc);
+
+    const GgufTensor &ipT = mf.require(p + "indexer.proj.weight");
+    const auto idxProjS = lp.addCopy(mf, ipT, uint64_t{8} * config_.hidden * sizeof(float));
+    const auto idxQNormWS = lp.addCopy(mf, mf.require(p + "indexer.q_norm.weight"));
+    const auto idxQNormBS = lp.addCopy(mf, mf.require(p + "indexer.q_norm.bias"));
+    const auto idxKNormWS = lp.addCopy(mf, mf.require(p + "indexer.k_norm.weight"));
+    const auto idxKNormBS = lp.addCopy(mf, mf.require(p + "indexer.k_norm.bias"));
+
+    const auto ffnNormS = lp.addCopy(mf, mf.require(p + "ffn_norm.weight"));
+    const auto preExpNormS = lp.addCopy(mf, mf.require(p + "ffn_pre_exp_norm.weight"));
+    const auto routedNormS = lp.addCopy(mf, mf.require(p + "ffn_routed_norm.weight"));
+    const auto expProbsBS = lp.addCopy(mf, mf.require(p + "exp_probs_b.bias"));
+    const auto routerS = lp.addCopy(mf, mf.require(p + "ffn_gate_inp.weight"));
+
+    const GgufTensor &ldT = mf.require(p + "ffn_latent_down.weight");
+    const GgufTensor &luT = mf.require(p + "ffn_latent_up.weight");
+    const GgufTensor &suT = mf.require(p + "ffn_up_shexp.weight");
+    const GgufTensor &sdT = mf.require(p + "ffn_down_shexp.weight");
+    const GgufTensor &ueT = mf.require(p + "ffn_up_exps.weight");
+    const GgufTensor &deT = mf.require(p + "ffn_down_exps.weight");
+    const std::array<const GgufTensor *, 1> ldSrc{&ldT}, luSrc{&luT}, suSrc{&suT}, sdSrc{&sdT},
+        ueSrc{&ueT}, deSrc{&deT};
+    const auto latDownS = lp.addRepack(mf, ldSrc);
+    const auto latUpS = lp.addRepack(mf, luSrc);
+    const auto shUpS = lp.addRepack(mf, suSrc);
+    const auto shDownS = lp.addRepack(mf, sdSrc);
+    const auto upExpsS = lp.addRepack(mf, ueSrc);
+    const auto downExpsS = lp.addRepack(mf, deSrc);
+
+    mtp_.image = lp.finalize(backend_, weightMemory_->storage(), "nemochonk/mtp-blk40");
+    weightBytes_ += mtp_.image.allocatedBytes();
+
+    const auto viewC = [&](const ImagePacker::CopySlice &s) {
+      return backend_.view(mtp_.image, s.offset, s.bytes);
+    };
+    mtp_.enorm = viewC(enormS);
+    mtp_.hnorm = viewC(hnormS);
+    mtp_.sharedHeadNorm = viewC(sharedHeadNormS);
+    mtp_.ehProj = projectionOf(backend_, mtp_.image, ehProjS);
+    mtp_.attnNorm = viewC(attnNormS);
+    mtp_.dsaQkv = projectionOf(backend_, mtp_.image, dsaQkvS);
+    mtp_.dsaWo = projectionOf(backend_, mtp_.image, dsaWoS);
+    mtp_.indexerQB = projectionOf(backend_, mtp_.image, idxQBS);
+    mtp_.indexerK = projectionOf(backend_, mtp_.image, idxKS);
+    mtp_.indexerProj = ops::QuantizedSegment::floats(8, config_.hidden, viewC(idxProjS));
+    mtp_.idxQNormW = viewC(idxQNormWS);
+    mtp_.idxQNormB = viewC(idxQNormBS);
+    mtp_.idxKNormW = viewC(idxKNormWS);
+    mtp_.idxKNormB = viewC(idxKNormBS);
+    mtp_.ffnNorm = viewC(ffnNormS);
+    mtp_.ffnPreExpNorm = viewC(preExpNormS);
+    mtp_.ffnRoutedNorm = viewC(routedNormS);
+    mtp_.expProbsB = viewC(expProbsBS);
+    mtp_.router = ops::QuantizedSegment::floats(config_.experts, config_.hidden, viewC(routerS));
+    mtp_.latentDown = projectionOf(backend_, mtp_.image, latDownS);
+    mtp_.latentUp = projectionOf(backend_, mtp_.image, latUpS);
+    mtp_.sharedUp = projectionOf(backend_, mtp_.image, shUpS);
+    mtp_.sharedDown = projectionOf(backend_, mtp_.image, shDownS);
+    mtp_.routedUp = segmentOf(backend_, mtp_.image, upExpsS);
+    mtp_.routedDown = segmentOf(backend_, mtp_.image, downExpsS);
+
+    std::vector<metal::MetalBuffer> planes{
+        mtp_.routedUp.plane0, mtp_.routedUp.plane1Slot(), mtp_.routedUp.meta,
+        mtp_.routedUp.plane0, mtp_.routedUp.plane1Slot(), mtp_.routedUp.meta,
+        mtp_.routedDown.plane0, mtp_.routedDown.plane1Slot(), mtp_.routedDown.meta};
+    mtp_.expertChunks = ops::ExpertChunks::of(std::move(planes), config_.experts, config_.experts,
+                                              config_.experts, mtp_.routedUp, mtp_.routedUp, mtp_.routedDown);
+    hasMtp_ = true;
+    std::fprintf(stderr, "NemoChonk MTP predictor active: %s (%.1f MiB)\n", mtpPath->filename().c_str(),
+                 double(mtp_.image.allocatedBytes()) / (1024.0 * 1024.0));
+    std::fflush(stderr);
+  } catch (const std::exception &e) {
+    logWarning("NemoChonk MTP disabled (", e.what(), ")");
+    mtp_ = MtpWeights{};
+    hasMtp_ = false;
+  }
 }
 
 void NemoChonkModel::allocateStateAndScratch() {
@@ -760,6 +906,16 @@ void NemoChonkModel::allocateStateAndScratch() {
     }
   }
 
+  // Allocate MTP BF16 KV cache (1 layer) when companion blk.40 is loaded.
+  if (hasMtp_) {
+    mtpState_.kCache = allocState(uint64_t{totalPositions_} * config_.headDim * sizeof(uint16_t),
+                                  "nemochonk/mtp-k-cache");
+    mtpState_.vCache = allocState(uint64_t{totalPositions_} * config_.headDim * sizeof(uint16_t),
+                                  "nemochonk/mtp-v-cache");
+    mtpState_.ikCache = allocState(uint64_t{totalPositions_} * config_.idxDim * sizeof(uint16_t),
+                                   "nemochonk/mtp-ik-cache");
+  }
+
   // Compute maximum storage rows and LinearScratch across all projections at decode (1) and prefill (maxChunk).
   const uint32_t maxChunk = options_.maxChunkRows;
   uint32_t maxStoreRows = maxChunk;
@@ -806,6 +962,17 @@ void NemoChonkModel::allocateStateAndScratch() {
       accountProj(l.sharedUp, true);
       accountProj(l.sharedDown, true);
     }
+  }
+  if (hasMtp_) {
+    accountProj(mtp_.ehProj, true);
+    accountProj(mtp_.dsaQkv, true);
+    accountProj(mtp_.dsaWo, true);
+    accountProj(mtp_.indexerQB, true);
+    accountProj(mtp_.indexerK, true);
+    accountProj(mtp_.latentDown, true);
+    accountProj(mtp_.latentUp, true);
+    accountProj(mtp_.sharedUp, true);
+    accountProj(mtp_.sharedDown, true);
   }
 
   tokensBuf_ = allocScratch(uint64_t{maxChunk} * sizeof(uint32_t), "nemochonk/tokens");
@@ -883,6 +1050,20 @@ void NemoChonkModel::allocateStateAndScratch() {
   linearScratch_.partials = allocScratch(linSz.partials, "nemochonk/lin-partials");
   linearScratch_.counters = allocScratch(linSz.counters, "nemochonk/lin-counters");
   std::memset(linearScratch_.counters.contents(), 0, linearScratch_.counters.sizeBytes());
+
+  if (hasMtp_) {
+    prefillReadouts_ = allocScratch(uint64_t{maxStoreRows + lmRows} * config_.hidden * sizeof(uint16_t),
+                                    "nemochonk/prefill-readouts");
+    prevReadout_ = allocState(uint64_t{config_.hidden} * sizeof(uint16_t), "nemochonk/prev-readout");
+    mtpEmb_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/mtp-emb");
+    mtpPair_ = allocScratch(uint64_t{maxStoreRows} * 2u * config_.hidden * sizeof(uint16_t), "nemochonk/mtp-pair");
+    mtpResid_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/mtp-resid");
+    mtpHeadOut_ = allocScratch(uint64_t{NEMO_MAX_VERIFY_ROWS} * config_.hidden * sizeof(uint16_t),
+                               "nemochonk/mtp-head-out");
+    mtpCacheTokens_ = allocScratch(uint64_t{maxChunk} * sizeof(uint32_t), "nemochonk/mtp-cache-tokens");
+    mtpCacheHidden_ = allocScratch(uint64_t{maxChunk} * config_.hidden * sizeof(uint16_t),
+                                   "nemochonk/mtp-cache-hidden");
+  }
 }
 
 void NemoChonkModel::initAneMixer() {
@@ -955,11 +1136,20 @@ void NemoChonkModel::initAneFfn() {
 }
 
 void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const {
+  addShortcutMoeWeights(graph, l.expProbsB, l.router, l.latentDown, l.latentUp, l.expertChunks, l.ffnRoutedNorm,
+                        l.routedUp.formatId, l.routedDown.formatId, rows);
+}
+
+void NemoChonkModel::addShortcutMoeWeights(metal::CommandGraph &graph, const metal::MetalBuffer &expProbsB,
+                                           const ops::QuantizedSegment &router, const ops::Projection &latentDown,
+                                           const ops::Projection &latentUp, const ops::ExpertChunks &expertChunks,
+                                           const metal::MetalBuffer &ffnRoutedNorm, uint32_t upFmt, uint32_t dnFmt,
+                                           uint32_t rows) const {
   const uint32_t H = config_.hidden;
   const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
 
   const ops::FloatTile rTile = lin.ggufFloatTile(rows, config_.experts, ops::QuantizedSegment::kFloat32);
-  ops::addGgufFloat(graph, shortcutOut_, l.router, moeScratch_.groupedInput, rows,
+  ops::addGgufFloat(graph, shortcutOut_, router, moeScratch_.groupedInput, rows,
                     SPLASH_MOE_WIDE_EXPERT_SLOTS, 0, ops::FloatOutput::Float32, rTile);
 
   const uint32_t tileRows = (rows > 32) ? 32u : 8u;
@@ -970,22 +1160,25 @@ void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeigh
       uint64_t{rows} * config_.expertsPerToken));
 
   ops::resident::addBiasedRouteAndGroup(
-      graph, moeScratch_, l.expProbsB, slotTable_,
+      graph, moeScratch_, expProbsB, slotTable_,
       MoeBiasedRouteParams{{rows, H, config_.experts, config_.expertsPerToken}, config_.routedScale},
       MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0});
 
-  addLinear(graph, shortcutOut_, l.latentDown, moeLatent_, rows);
-  ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, slotTable_, expertScales_, l.expertChunks,
-                                  l.ffnRoutedNorm, moeNormed_, rows, tileRows, maxTiles, config_.moeLatent,
-                                  config_.moeExpertFfn, config_.experts, config_.expertsPerToken, l.routedUp.formatId,
-                                  l.routedDown.formatId, config_.rmsEps, useMmaMoe_);
-  addLinear(graph, moeNormed_, l.latentUp, routedOut_, rows);
+  addLinear(graph, shortcutOut_, latentDown, moeLatent_, rows);
+  ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, slotTable_, expertScales_, expertChunks,
+                                  ffnRoutedNorm, moeNormed_, rows, tileRows, maxTiles, config_.moeLatent,
+                                  config_.moeExpertFfn, config_.experts, config_.expertsPerToken, upFmt,
+                                  dnFmt, config_.rmsEps, useMmaMoe_);
+  addLinear(graph, moeNormed_, latentUp, routedOut_, rows);
 }
 
 void NemoChonkModel::reset() {
   for (GdpState &s : gdpStates_) {
     std::memset(s.convState.contents(), 0, s.convState.sizeBytes());
     std::memset(s.ssmState.contents(), 0, s.ssmState.sizeBytes());
+  }
+  if (hasMtp_) {
+    std::memset(prevReadout_.contents(), 0, prevReadout_.sizeBytes());
   }
   auto *pages = static_cast<uint32_t *>(pageTableBuf_.contents());
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
@@ -998,6 +1191,9 @@ uint64_t NemoChonkModel::stateSnapshotBytes() const noexcept {
   uint64_t total = 0;
   for (const GdpState &s : gdpStates_) {
     total += s.convState.sizeBytes() + s.ssmState.sizeBytes();
+  }
+  if (hasMtp_) {
+    total += prevReadout_.sizeBytes();
   }
   return total;
 }
@@ -1015,6 +1211,10 @@ void NemoChonkModel::captureState(std::span<uint8_t> dst) const {
     const size_t ssmBytes = s.ssmState.sizeBytes();
     std::memcpy(dst.data() + off, s.ssmState.contents(), ssmBytes);
     off += ssmBytes;
+  }
+  if (hasMtp_) {
+    std::memcpy(dst.data() + off, prevReadout_.contents(), prevReadout_.sizeBytes());
+    off += prevReadout_.sizeBytes();
   }
   if (off != expected) {
     throw std::logic_error("NemoChonk state capture byte count mismatch");
@@ -1035,6 +1235,9 @@ void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> sr
     std::memcpy(s.ssmState.contents(), src.data() + off, ssmBytes);
     off += ssmBytes;
   }
+  if (hasMtp_) {
+    std::memcpy(prevReadout_.contents(), src.data() + off, prevReadout_.sizeBytes());
+  }
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   position_ = boundary;
   pendingVerifyRows_ = 0;
@@ -1043,7 +1246,7 @@ void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> sr
 void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {
   if (std::max(from, to) >= totalPages_) throw std::out_of_range("NemoChonk KV page out of range");
   if (from == to) return;
-  for (DsaState &st : dsaStates_) {
+  const auto copyState = [&](const DsaState &st) {
     const auto copyBuf = [&](const metal::MetalBuffer &buf) {
       if (!buf) return;
       const size_t pageBytes = buf.sizeBytes() / totalPages_;
@@ -1056,12 +1259,14 @@ void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {
     copyBuf(st.vScales);
     copyBuf(st.ikCache);
     copyBuf(st.ikScales);
-  }
+  };
+  for (DsaState &st : dsaStates_) copyState(st);
+  if (hasMtp_) copyState(mtpState_);
 }
 
 void NemoChonkModel::clearPage(uint32_t page) {
   if (page >= totalPages_) throw std::out_of_range("NemoChonk KV page out of range");
-  for (DsaState &st : dsaStates_) {
+  const auto clearState = [&](const DsaState &st) {
     const auto zeroBuf = [&](const metal::MetalBuffer &buf) {
       if (!buf) return;
       const size_t pageBytes = buf.sizeBytes() / totalPages_;
@@ -1073,7 +1278,9 @@ void NemoChonkModel::clearPage(uint32_t page) {
     zeroBuf(st.vScales);
     zeroBuf(st.ikCache);
     zeroBuf(st.ikScales);
-  }
+  };
+  for (DsaState &st : dsaStates_) clearState(st);
+  if (hasMtp_) clearState(mtpState_);
 }
 
 ops::PreparedInput NemoChonkModel::addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
@@ -1107,6 +1314,322 @@ NemoPendingCommand NemoChonkModel::submitVerify(std::span<const uint32_t> tokens
                        true);
 }
 
+void NemoChonkModel::addMtpPredict(metal::CommandGraph &graph, const metal::MetalBuffer &tokBuf,
+                                   const metal::MetalBuffer &hidBuf, uint32_t physicalPos, uint32_t rows,
+                                   bool cacheOnly) const {
+  const uint32_t H = config_.hidden;
+  const uint32_t dsaQkvStride = config_.attnHeads * config_.headDim + 2 * config_.headDim;
+  ops::Embedding::add(graph, tokBuf, tokenEmbd_, mtpEmb_, rows);
+  ops::resident::addMtpPairNorm(graph, mtpEmb_, hidBuf, mtp_.enorm, mtp_.hnorm, mtpPair_,
+                                NemoNormParams{rows, H, config_.rmsEps});
+  addLinear(graph, mtpPair_, mtp_.ehProj, mtpResid_, rows);
+  if (!cacheOnly) {
+    ops::resident::addRmsNorm(graph, mtpResid_, mtp_.ffnPreExpNorm, shortcutOut_,
+                              NemoNormParams{rows, H, config_.rmsEps});
+  }
+  ops::resident::addRmsNorm(graph, mtpResid_, mtp_.attnNorm, normOut_, NemoNormParams{rows, H, config_.rmsEps});
+  const ops::PreparedInput prep = addLinear(graph, normOut_, mtp_.dsaQkv, dsaQkv_, rows);
+  addLinear(graph, normOut_, mtp_.indexerK, dsaIkRaw_, rows, prep);
+  ops::resident::addDsaWriteCacheBf16(
+      graph, dsaQkv_, dsaIkRaw_, mtp_.idxKNormW, mtp_.idxKNormB, mtpState_.kCache, mtpState_.vCache,
+      mtpState_.ikCache, pageTableBuf_,
+      NemoDsaWriteParams{rows, physicalPos, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps});
+  if (cacheOnly) return;
+
+  const uint32_t mtpKvLen = physicalPos + rows;
+  const uint32_t mtpValidKeys = (mtpKvLen > 1u) ? (mtpKvLen - 1u) : 0u;
+  if (mtpValidKeys > config_.idxTopK) {
+    const ops::Linear &lin = (rows == 1u) ? linearDecode_ : linearPrefill_;
+    ops::resident::addLayerNorm(graph, normOut_, mtp_.idxQNormW, mtp_.idxQNormB, dsaIqIn_,
+                                NemoNormParams{rows, H, config_.lnEps});
+    addLinear(graph, dsaIqIn_, mtp_.indexerQB, dsaIq_, rows);
+    const ops::FloatTile iwTile = lin.ggufFloatTile(rows, 8, ops::QuantizedSegment::kFloat32);
+    ops::addGgufFloat(graph, normOut_, mtp_.indexerProj, dsaIw_, rows, 8, 0, ops::FloatOutput::Float32, iwTile);
+    const float weightScale = 1.0f / std::sqrt(float(config_.idxDim * config_.idxHeads));
+    const NemoDsaIndexerParams idxP{rows, physicalPos, mtpKvLen, config_.idxTopK, config_.idxHeads,
+                                    config_.idxDim, totalPositions_, 8, weightScale, 1u};
+    ops::resident::addDsaIndexerChunkBf16(graph, dsaIq_, mtpState_.ikCache, dsaIw_, dsaScores_, pageTableBuf_,
+                                          dsaTopkScratch_, dsaTopk_, idxP);
+  }
+
+  const float attnScale = 1.0f / std::sqrt(float(config_.headDim));
+  const uint32_t effKeys = std::min(mtpValidKeys, config_.idxTopK);
+  const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
+  const NemoDsaMqaParams mqaP{rows, physicalPos, mtpKvLen, config_.idxTopK, config_.attnHeads,
+                              config_.headDim, dsaQkvStride, splits, attnScale, 1u};
+  ops::resident::addDsaMqaDecodeBf16(graph, dsaQkv_, mtpState_.kCache, mtpState_.vCache, dsaTopk_, dsaPartialM_,
+                                     dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
+  addLinear(graph, dsaAttnOut_, mtp_.dsaWo, subUpdate_, rows);
+
+  ops::resident::addBf16AddInplace(graph, mtpResid_, subUpdate_, uint64_t{rows} * H);
+  ops::resident::addRmsNorm(graph, mtpResid_, mtp_.ffnNorm, normOut_, NemoNormParams{rows, H, config_.rmsEps});
+  addLinear(graph, normOut_, mtp_.sharedUp, denseInter_, rows);
+  const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
+  ops::resident::addClampedRelu2(graph, denseInter_,
+                                 NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp});
+  addLinear(graph, denseInter_, mtp_.sharedDown, subUpdate_, rows);
+
+  addShortcutMoeWeights(graph, mtp_.expProbsB, mtp_.router, mtp_.latentDown, mtp_.latentUp, mtp_.expertChunks,
+                        mtp_.ffnRoutedNorm, mtp_.routedUp.formatId, mtp_.routedDown.formatId, rows);
+  ops::resident::addBf16AddInplace(graph, subUpdate_, routedOut_, uint64_t{rows} * H);
+  ops::resident::addBf16AddInplace(graph, mtpResid_, subUpdate_, uint64_t{rows} * H);
+  ops::resident::addRmsNorm(graph, mtpResid_, mtp_.sharedHeadNorm, mtpHeadOut_,
+                            NemoNormParams{rows, H, config_.rmsEps});
+}
+
+void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows, bool computeLogits, uint32_t logitRows,
+                                      std::span<const uint32_t> argmaxAllowMasks, bool verifyMode, bool useAneMixer,
+                                      bool useAneFfn, const metal::MetalBuffer &readoutDst) const {
+  const uint32_t H = config_.hidden;
+  const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
+                                                    config_.householder * (config_.ssmKeyDim + config_.ssmValDim));
+  const uint32_t qkvgStride = convChannels + config_.ssmInner;
+  const uint32_t dsaQkvStride = config_.attnHeads * config_.headDim + 2 * config_.headDim;
+  const uint32_t kvLen = position_ + rows;
+  const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
+
+  // 1. Token embeddings -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
+  ops::Embedding::add(graph, tokensBuf_, tokenEmbd_, subUpdate_, rows);
+  {
+    const LayerWeights &l0 = layers_[0];
+    ops::resident::addWideInitReadRms(graph, subUpdate_, streams_, l0.hcAttnRead, l0.attnNorm, normOut_,
+                                      l0.hasMoe ? l0.hcMoeRead : l0.hcAttnRead,
+                                      l0.hasMoe ? l0.ffnPreExpNorm : l0.attnNorm, shortcutOut_,
+                                      NemoWideReadParams{rows, H, config_.rmsEps, l0.hasMoe ? 1u : 0u, 0u});
+  }
+
+  // 2. Run all 40 layers with fused wide-residual write+read boundaries and optional ANE mixer/FFN offload.
+  for (uint32_t il = 0; il < config_.blocks; ++il) {
+    const LayerWeights &l = layers_[il];
+    const bool aneLayer = useAneMixer && aneMixer_->offloadsLayer(il);
+    bool shortcutMoeRan = false;
+
+    if (!l.isDsa) {
+      // GDP mixer.
+      const GdpState &st = gdpStates_[l.gdpIndex];
+      if (aneLayer) {
+        aneMixer_->start(graph, il, normOut_, rows);
+        ops::PreparedInput prep{};
+        if (const auto &gp = aneMixer_->gpuProjection(il)) {
+          prep = addLinear(graph, normOut_, *gp, qkvg_, rows);
+        }
+        addLinear(graph, normOut_, l.ba, ba_, rows, prep);
+        if (l.hasMoe) {
+          addShortcutMoe(graph, l, rows);
+          shortcutMoeRan = true;
+        }
+        aneMixer_->join(graph, qkvg_);
+      } else {
+        const ops::PreparedInput prep = addLinear(graph, normOut_, l.qkvg, qkvg_, rows);
+        addLinear(graph, normOut_, l.ba, ba_, rows, prep);
+      }
+
+      const NemoGdpParams gp{rows, config_.ssmHeads, config_.ssmKeyDim, config_.ssmValDim,
+                             config_.householder, config_.ssmConvK, convChannels, qkvgStride, 128, config_.rmsEps};
+      if (verifyMode) {
+        const GdpVerifySnap &vs = gdpVerifySnaps_[l.gdpIndex];
+        ops::resident::addGdpVerifyFused(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
+                                          st.ssmState, vs.convSnaps, vs.ssmSnaps, gdpGated_, gp);
+      } else if (rows == 1) {
+        ops::resident::addGdpDecodeFused(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
+                                         st.ssmState, gdpGated_, gp);
+      } else {
+        ops::resident::addGdpPrefill(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
+                                     st.ssmState, convOut_, gdpBeta_, gdpDecay_, gdpOutF32_, gdpGated_, gp);
+      }
+      addLinear(graph, gdpGated_, l.wo, subUpdate_, rows);
+    } else {
+      // DSA sparse MQA mixer.
+      const DsaState &st = dsaStates_[l.dsaIndex];
+      if (aneLayer) {
+        aneMixer_->start(graph, il, normOut_, rows);
+        addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows);
+        if (l.hasMoe) {
+          addShortcutMoe(graph, l, rows);
+          shortcutMoeRan = true;
+        }
+        aneMixer_->join(graph, dsaQkv_);
+      } else {
+        const ops::PreparedInput prep = addLinear(graph, normOut_, l.dsaQkv, dsaQkv_, rows);
+        addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows, prep);
+      }
+
+      const bool kvBf16 = (options_.kvFormat == NemoKvFormat::BFloat16);
+      const NemoDsaWriteParams writeP{rows, position_, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps};
+      if (kvBf16) {
+        ops::resident::addDsaWriteCacheBf16(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache,
+                                            st.vCache, st.ikCache, pageTableBuf_, writeP);
+      } else {
+        ops::resident::addDsaWriteCache(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache, st.kScales,
+                                        st.vCache, st.vScales, st.ikCache, st.ikScales, pageTableBuf_, writeP);
+      }
+
+      if (kvLen > config_.idxTopK) {
+        ops::resident::addLayerNorm(graph, normOut_, l.idxQNormW, l.idxQNormB, dsaIqIn_,
+                                    NemoNormParams{rows, H, config_.lnEps});
+        addLinear(graph, dsaIqIn_, l.indexerQB, dsaIq_, rows);
+
+        const ops::FloatTile iwTile = lin.ggufFloatTile(rows, 8, ops::QuantizedSegment::kFloat32);
+        ops::addGgufFloat(graph, normOut_, l.indexerProj, dsaIw_, rows, 8, 0, ops::FloatOutput::Float32, iwTile);
+
+        const float weightScale = 1.0f / std::sqrt(float(config_.idxDim * config_.idxHeads));
+        for (uint32_t rowOff = 0; rowOff < rows; rowOff += kScoreRows) {
+          const uint32_t subRows = std::min(kScoreRows, rows - rowOff);
+          const uint64_t iqRowBytes = uint64_t{config_.idxHeads} * config_.idxDim * sizeof(uint16_t);
+          const uint64_t iwRowBytes = uint64_t{8} * sizeof(float);
+          const uint64_t topkRowBytes = uint64_t{config_.idxTopK} * sizeof(uint32_t);
+          const metal::MetalBuffer subIq =
+              backend_.view(dsaIq_, uint64_t{rowOff} * iqRowBytes, uint64_t{subRows} * iqRowBytes);
+          const metal::MetalBuffer subIw =
+              backend_.view(dsaIw_, uint64_t{rowOff} * iwRowBytes, uint64_t{subRows} * iwRowBytes);
+          const metal::MetalBuffer subTopk =
+              backend_.view(dsaTopk_, uint64_t{rowOff} * topkRowBytes, uint64_t{subRows} * topkRowBytes);
+          const NemoDsaIndexerParams idxP{subRows, position_ + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
+                                          config_.idxDim, totalPositions_, 8, weightScale, 0u};
+          if (kvBf16) {
+            ops::resident::addDsaIndexerChunkBf16(graph, subIq, st.ikCache, subIw, dsaScores_, pageTableBuf_,
+                                                  dsaTopkScratch_, subTopk, idxP);
+          } else {
+            ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, st.ikScales, subIw, dsaScores_, pageTableBuf_,
+                                              dsaTopkScratch_, subTopk, idxP);
+          }
+        }
+      }
+
+      const float attnScale = 1.0f / std::sqrt(float(config_.headDim));
+      if (rows < kDsaDecodeRowCutoff) {
+        const uint32_t effKeys = std::min(kvLen, config_.idxTopK);
+        const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
+        const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
+                                    config_.headDim, dsaQkvStride, splits, attnScale, 0u};
+        if (kvBf16) {
+          ops::resident::addDsaMqaDecodeBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaPartialM_,
+                                             dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
+        } else {
+          ops::resident::addDsaMqaDecode(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
+                                         dsaPartialM_, dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
+        }
+      } else {
+        const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
+                                    config_.headDim, dsaQkvStride, 1, attnScale, 0u};
+        if (kvBf16) {
+          ops::resident::addDsaMqaPrefillBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaAttnOut_,
+                                              pageTableBuf_, mqaP);
+        } else {
+          ops::resident::addDsaMqaPrefill(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
+                                          dsaAttnOut_, pageTableBuf_, mqaP);
+        }
+      }
+      addLinear(graph, dsaAttnOut_, l.dsaWo, subUpdate_, rows);
+    }
+
+    if (!l.hasDenseFfn && !l.hasMoe) {
+      if (il + 1 < config_.blocks) {
+        const LayerWeights &nxt = layers_[il + 1];
+        ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
+                                           nxt.hcAttnRead, nxt.attnNorm, normOut_,
+                                           nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
+                                           nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm, shortcutOut_,
+                                           NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, 0u});
+      } else {
+        ops::resident::addWideWrite(graph, streams_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
+                                    NemoWideWriteParams{rows, H});
+      }
+      continue;
+    }
+
+    ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
+                                       l.hcFfnRead, l.ffnNorm, normOut_, l.hcFfnRead, l.ffnNorm, normOut_,
+                                       NemoWideReadParams{rows, H, config_.rmsEps, 0u, 0u});
+
+    bool routedFused = false;
+    const bool aneFfnLayer =
+        useAneFfn && aneFfn_->offloadsLayer(il) &&
+        linearPrefill_.plan(aneFfn_->gpuDown(il), rows, ops::LinearEpilogue::Residual).configuration().splits == 1;
+
+    if (l.hasDenseFfn) {
+      if (aneFfnLayer) {
+        aneFfn_->start(graph, il, normOut_, rows);
+        const uint32_t gpuCols = aneFfn_->gpuChannels(il);
+        addLinear(graph, normOut_, aneFfn_->gpuUp(il), denseInter_, rows);
+        const uint64_t count = uint64_t{rows} * gpuCols;
+        ops::resident::addClampedRelu2(graph, denseInter_,
+                                       NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp});
+        linearPrefill_.addResidualProjection(graph, denseInter_, aneFfn_->gpuDown(il), zeroHidden_, subUpdate_,
+                                             rows, linearScratch_);
+        aneFfn_->join(graph, subUpdate_);
+      } else {
+        addLinear(graph, normOut_, l.ffnUp, denseInter_, rows);
+        const uint64_t count = uint64_t{rows} * config_.denseFfn;
+        ops::resident::addClampedRelu2(graph, denseInter_,
+                                       NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp});
+        addLinear(graph, denseInter_, l.ffnDown, subUpdate_, rows);
+      }
+    } else {
+      if (!shortcutMoeRan) {
+        addShortcutMoe(graph, l, rows);
+      }
+      if (aneFfnLayer) {
+        aneFfn_->start(graph, il, normOut_, rows);
+        const uint32_t gpuCols = aneFfn_->gpuChannels(il);
+        addLinear(graph, normOut_, aneFfn_->gpuUp(il), denseInter_, rows);
+        const uint64_t shCount = uint64_t{rows} * gpuCols;
+        ops::resident::addClampedRelu2(graph, denseInter_,
+                                       NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp});
+        linearPrefill_.addResidualProjection(graph, denseInter_, aneFfn_->gpuDown(il), routedOut_, subUpdate_,
+                                             rows, linearScratch_);
+        aneFfn_->join(graph, subUpdate_);
+        routedFused = true;
+      } else {
+        addLinear(graph, normOut_, l.sharedUp, denseInter_, rows);
+        const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
+        ops::resident::addClampedRelu2(graph, denseInter_,
+                                       NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp});
+        addLinear(graph, denseInter_, l.sharedDown, subUpdate_, rows);
+      }
+    }
+
+    const uint32_t hasAdd = (l.hasMoe && !routedFused) ? 1u : 0u;
+    if (il + 1 < config_.blocks) {
+      const LayerWeights &nxt = layers_[il + 1];
+      ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix,
+                                         l.hcFfnWrite, nxt.hcAttnRead, nxt.attnNorm, normOut_,
+                                         nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
+                                         nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm, shortcutOut_,
+                                         NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, hasAdd});
+    } else if (computeLogits || (!verifyMode && hasMtp_)) {
+      if ((logitRows == rows && rows > 1) || (!verifyMode && hasMtp_)) {
+        ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix,
+                                           l.hcFfnWrite, hcHeadRead_, outputNorm_, readoutDst, hcHeadRead_,
+                                           outputNorm_, readoutDst,
+                                           NemoWideReadParams{rows, H, config_.rmsEps, 0u, hasAdd});
+      } else {
+        const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
+        const uint64_t lastUpdOff = uint64_t{rows - 1} * H * sizeof(uint16_t);
+        const metal::MetalBuffer lastStream = backend_.view(streams_, lastOff, uint64_t{3} * H * sizeof(float));
+        const metal::MetalBuffer lastUpd = backend_.view(subUpdate_, lastUpdOff, uint64_t{H} * sizeof(uint16_t));
+        const metal::MetalBuffer lastAdd =
+            hasAdd ? backend_.view(routedOut_, lastUpdOff, uint64_t{H} * sizeof(uint16_t)) : lastUpd;
+        ops::resident::addWideWriteReadRms(graph, lastStream, lastUpd, lastAdd, l.hcFfnMix, l.hcFfnWrite, hcHeadRead_,
+                                           outputNorm_, readoutDst, hcHeadRead_, outputNorm_, readoutDst,
+                                           NemoWideReadParams{1, H, config_.rmsEps, 0u, hasAdd});
+      }
+    }
+  }
+
+  // 3. LM head + GPU argmax (final row for normal chunk, or all rows for verify).
+  if (computeLogits) {
+    metal::MetalBuffer headIn = readoutDst;
+    if (!verifyMode && hasMtp_ && rows > 1u) {
+      const uint32_t lmDecRows = std::max(1u, linearDecode_.storageRows(1, lmHead_.shape()));
+      headIn = backend_.view(readoutDst, uint64_t{rows - 1u} * H * sizeof(uint16_t),
+                             uint64_t{lmDecRows} * H * sizeof(uint16_t));
+    }
+    addLinear(graph, headIn, lmHead_, logitsF32_, logitRows);
+    ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, argmaxAllowMasks, kArgmaxGroups);
+  }
+}
+
 NemoPendingCommand NemoChonkModel::submitForward(std::span<const uint32_t> tokens, bool computeLogits,
                                                  uint32_t logitRows, std::span<const uint32_t> pages,
                                                  metal::CommandCompletion completion,
@@ -1138,257 +1661,17 @@ NemoPendingCommand NemoChonkModel::submitForward(std::span<const uint32_t> token
   const bool useAneFfn = !verifyMode && aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
   metal::CommandGraph graph((useAneMixer || useAneFfn) ? 2048 : 1024);
   const uint32_t H = config_.hidden;
-  const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
-                                                    config_.householder * (config_.ssmKeyDim + config_.ssmValDim));
-  const uint32_t qkvgStride = convChannels + config_.ssmInner;
-  const uint32_t dsaQkvStride = config_.attnHeads * config_.headDim + 2 * config_.headDim;
-  const uint32_t kvLen = position_ + rows;
-  const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
+  const metal::MetalBuffer &readoutDst = (!verifyMode && hasMtp_) ? prefillReadouts_ : lastNormOut_;
 
   try {
-    // 1. Token embeddings -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
-    ops::Embedding::add(graph, tokensBuf_, tokenEmbd_, subUpdate_, rows);
-    {
-      const LayerWeights &l0 = layers_[0];
-      ops::resident::addWideInitReadRms(graph, subUpdate_, streams_, l0.hcAttnRead, l0.attnNorm, normOut_,
-                                        l0.hasMoe ? l0.hcMoeRead : l0.hcAttnRead,
-                                        l0.hasMoe ? l0.ffnPreExpNorm : l0.attnNorm, shortcutOut_,
-                                        NemoWideReadParams{rows, H, config_.rmsEps, l0.hasMoe ? 1u : 0u, 0u});
-    }
-
-    // 2. Run all 40 layers with fused wide-residual write+read boundaries and optional ANE mixer/FFN offload.
-    for (uint32_t il = 0; il < config_.blocks; ++il) {
-      const LayerWeights &l = layers_[il];
-      const bool aneLayer = useAneMixer && aneMixer_->offloadsLayer(il);
-      bool shortcutMoeRan = false;
-
-      if (!l.isDsa) {
-        // GDP mixer.
-        const GdpState &st = gdpStates_[l.gdpIndex];
-        if (aneLayer) {
-          aneMixer_->start(graph, il, normOut_, rows);
-          // Concurrently on GPU while ANE computes offloaded qkvg [4608, 3072] blocks:
-          // run any remaining GPU qkvg columns + ba, plus the ENTIRE Shortcut MoE on MoE layers!
-          ops::PreparedInput prep{};
-          if (const auto &gp = aneMixer_->gpuProjection(il)) {
-            prep = addLinear(graph, normOut_, *gp, qkvg_, rows);
-          }
-          addLinear(graph, normOut_, l.ba, ba_, rows, prep);
-          if (l.hasMoe) {
-            addShortcutMoe(graph, l, rows);
-            shortcutMoeRan = true;
-          }
-          aneMixer_->join(graph, qkvg_);
-        } else {
-          const ops::PreparedInput prep = addLinear(graph, normOut_, l.qkvg, qkvg_, rows);
-          addLinear(graph, normOut_, l.ba, ba_, rows, prep);
-        }
-
-        const NemoGdpParams gp{rows, config_.ssmHeads, config_.ssmKeyDim, config_.ssmValDim,
-                               config_.householder, config_.ssmConvK, convChannels, qkvgStride, 128, config_.rmsEps};
-        if (verifyMode) {
-          const GdpVerifySnap &vs = gdpVerifySnaps_[l.gdpIndex];
-          ops::resident::addGdpVerifyFused(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
-                                            st.ssmState, vs.convSnaps, vs.ssmSnaps, gdpGated_, gp);
-        } else if (rows == 1) {
-          ops::resident::addGdpDecodeFused(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
-                                           st.ssmState, gdpGated_, gp);
-        } else {
-          ops::resident::addGdpPrefill(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
-                                       st.ssmState, convOut_, gdpBeta_, gdpDecay_, gdpOutF32_, gdpGated_, gp);
-        }
-        addLinear(graph, gdpGated_, l.wo, subUpdate_, rows);
-      } else {
-        // DSA sparse MQA mixer.
-        const DsaState &st = dsaStates_[l.dsaIndex];
-        if (aneLayer) {
-          aneMixer_->start(graph, il, normOut_, rows);
-          // Concurrently on GPU while ANE computes dsaQkv [4608, 3072]:
-          // run indexerK + the ENTIRE Shortcut MoE on DSA+MoE layers!
-          addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows);
-          if (l.hasMoe) {
-            addShortcutMoe(graph, l, rows);
-            shortcutMoeRan = true;
-          }
-          aneMixer_->join(graph, dsaQkv_);
-        } else {
-          const ops::PreparedInput prep = addLinear(graph, normOut_, l.dsaQkv, dsaQkv_, rows);
-          addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows, prep);
-        }
-
-        const bool kvBf16 = (options_.kvFormat == NemoKvFormat::BFloat16);
-        const NemoDsaWriteParams writeP{rows, position_, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps};
-        if (kvBf16) {
-          ops::resident::addDsaWriteCacheBf16(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache,
-                                              st.vCache, st.ikCache, pageTableBuf_, writeP);
-        } else {
-          ops::resident::addDsaWriteCache(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache, st.kScales,
-                                          st.vCache, st.vScales, st.ikCache, st.ikScales, pageTableBuf_, writeP);
-        }
-
-        if (kvLen > config_.idxTopK) {
-          ops::resident::addLayerNorm(graph, normOut_, l.idxQNormW, l.idxQNormB, dsaIqIn_,
-                                      NemoNormParams{rows, H, config_.lnEps});
-          addLinear(graph, dsaIqIn_, l.indexerQB, dsaIq_, rows);
-
-          const ops::FloatTile iwTile = lin.ggufFloatTile(rows, 8, ops::QuantizedSegment::kFloat32);
-          ops::addGgufFloat(graph, normOut_, l.indexerProj, dsaIw_, rows, 8, 0, ops::FloatOutput::Float32, iwTile);
-
-          const float weightScale = 1.0f / std::sqrt(float(config_.idxDim * config_.idxHeads));
-          for (uint32_t rowOff = 0; rowOff < rows; rowOff += kScoreRows) {
-            const uint32_t subRows = std::min(kScoreRows, rows - rowOff);
-            const uint64_t iqRowBytes = uint64_t{config_.idxHeads} * config_.idxDim * sizeof(uint16_t);
-            const uint64_t iwRowBytes = uint64_t{8} * sizeof(float);
-            const uint64_t topkRowBytes = uint64_t{config_.idxTopK} * sizeof(uint32_t);
-            const metal::MetalBuffer subIq =
-                backend_.view(dsaIq_, uint64_t{rowOff} * iqRowBytes, uint64_t{subRows} * iqRowBytes);
-            const metal::MetalBuffer subIw =
-                backend_.view(dsaIw_, uint64_t{rowOff} * iwRowBytes, uint64_t{subRows} * iwRowBytes);
-            const metal::MetalBuffer subTopk =
-                backend_.view(dsaTopk_, uint64_t{rowOff} * topkRowBytes, uint64_t{subRows} * topkRowBytes);
-            const NemoDsaIndexerParams idxP{subRows, position_ + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
-                                            config_.idxDim, totalPositions_, 8, weightScale};
-            if (kvBf16) {
-              ops::resident::addDsaIndexerChunkBf16(graph, subIq, st.ikCache, subIw, dsaScores_, pageTableBuf_,
-                                                    dsaTopkScratch_, subTopk, idxP);
-            } else {
-              ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, st.ikScales, subIw, dsaScores_, pageTableBuf_,
-                                                dsaTopkScratch_, subTopk, idxP);
-            }
-          }
-        }
-
-        const float attnScale = 1.0f / std::sqrt(float(config_.headDim));
-        if (rows < kDsaDecodeRowCutoff) {
-          const uint32_t effKeys = std::min(kvLen, config_.idxTopK);
-          const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
-          const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
-                                      config_.headDim, dsaQkvStride, splits, attnScale};
-          if (kvBf16) {
-            ops::resident::addDsaMqaDecodeBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaPartialM_,
-                                               dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
-          } else {
-            ops::resident::addDsaMqaDecode(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
-                                           dsaPartialM_, dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
-          }
-        } else {
-          const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
-                                      config_.headDim, dsaQkvStride, 1, attnScale};
-          if (kvBf16) {
-            ops::resident::addDsaMqaPrefillBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaAttnOut_,
-                                                pageTableBuf_, mqaP);
-          } else {
-            ops::resident::addDsaMqaPrefill(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
-                                            dsaAttnOut_, pageTableBuf_, mqaP);
-          }
-        }
-        addLinear(graph, dsaAttnOut_, l.dsaWo, subUpdate_, rows);
-      }
-
-      if (!l.hasDenseFfn && !l.hasMoe) {
-        // No FFN in this block: fuse mixer write directly with next block's pre-mixer read (+ shortcut).
-        if (il + 1 < config_.blocks) {
-          const LayerWeights &nxt = layers_[il + 1];
-          ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
-                                             nxt.hcAttnRead, nxt.attnNorm, normOut_,
-                                             nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
-                                             nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm, shortcutOut_,
-                                             NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, 0u});
-        } else {
-          ops::resident::addWideWrite(graph, streams_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
-                                      NemoWideWriteParams{rows, H});
-        }
-        continue;
-      }
-
-      // Fuse mixer write + FFN pre-norm read.
-      ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
-                                         l.hcFfnRead, l.ffnNorm, normOut_, l.hcFfnRead, l.ffnNorm, normOut_,
-                                         NemoWideReadParams{rows, H, config_.rmsEps, 0u, 0u});
-
-      bool routedFused = false;
-      const bool aneFfnLayer =
-          useAneFfn && aneFfn_->offloadsLayer(il) &&
-          linearPrefill_.plan(aneFfn_->gpuDown(il), rows, ops::LinearEpilogue::Residual).configuration().splits == 1;
-
-      if (l.hasDenseFfn) {
-        if (aneFfnLayer) {
-          aneFfn_->start(graph, il, normOut_, rows);
-          const uint32_t gpuCols = aneFfn_->gpuChannels(il);
-          addLinear(graph, normOut_, aneFfn_->gpuUp(il), denseInter_, rows);
-          const uint64_t count = uint64_t{rows} * gpuCols;
-          ops::resident::addClampedRelu2(graph, denseInter_,
-                                         NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp});
-          linearPrefill_.addResidualProjection(graph, denseInter_, aneFfn_->gpuDown(il), zeroHidden_, subUpdate_,
-                                               rows, linearScratch_);
-          aneFfn_->join(graph, subUpdate_);
-        } else {
-          addLinear(graph, normOut_, l.ffnUp, denseInter_, rows);
-          const uint64_t count = uint64_t{rows} * config_.denseFfn;
-          ops::resident::addClampedRelu2(graph, denseInter_,
-                                         NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp});
-          addLinear(graph, denseInter_, l.ffnDown, subUpdate_, rows);
-        }
-      } else {
-        if (!shortcutMoeRan) {
-          addShortcutMoe(graph, l, rows);
-        }
-        // Shared expert on post-mixer normOut_.
-        if (aneFfnLayer) {
-          aneFfn_->start(graph, il, normOut_, rows);
-          const uint32_t gpuCols = aneFfn_->gpuChannels(il);
-          addLinear(graph, normOut_, aneFfn_->gpuUp(il), denseInter_, rows);
-          const uint64_t shCount = uint64_t{rows} * gpuCols;
-          ops::resident::addClampedRelu2(graph, denseInter_,
-                                         NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp});
-          // Fuse routedOut_ residual directly into the GPU leading-inputs down projection;
-          // ANE join then adds the remaining channel partial into subUpdate_.
-          linearPrefill_.addResidualProjection(graph, denseInter_, aneFfn_->gpuDown(il), routedOut_, subUpdate_,
-                                               rows, linearScratch_);
-          aneFfn_->join(graph, subUpdate_);
-          routedFused = true;
-        } else {
-          addLinear(graph, normOut_, l.sharedUp, denseInter_, rows);
-          const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
-          ops::resident::addClampedRelu2(graph, denseInter_,
-                                         NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp});
-          addLinear(graph, denseInter_, l.sharedDown, subUpdate_, rows);
-        }
-      }
-
-      // Fuse FFN write (+ optional MoE routedOut_ add if not already fused into sharedDown) with next read.
-      const uint32_t hasAdd = (l.hasMoe && !routedFused) ? 1u : 0u;
-      if (il + 1 < config_.blocks) {
-        const LayerWeights &nxt = layers_[il + 1];
-        ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix,
-                                           l.hcFfnWrite, nxt.hcAttnRead, nxt.attnNorm, normOut_,
-                                           nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
-                                           nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm, shortcutOut_,
-                                           NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, hasAdd});
-      } else if (computeLogits) {
-        if (logitRows == rows && rows > 1) {
-          ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix,
-                                             l.hcFfnWrite, hcHeadRead_, outputNorm_, lastNormOut_, hcHeadRead_,
-                                             outputNorm_, lastNormOut_,
-                                             NemoWideReadParams{rows, H, config_.rmsEps, 0u, hasAdd});
-        } else {
-          const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
-          const uint64_t lastUpdOff = uint64_t{rows - 1} * H * sizeof(uint16_t);
-          const metal::MetalBuffer lastStream = backend_.view(streams_, lastOff, uint64_t{3} * H * sizeof(float));
-          const metal::MetalBuffer lastUpd = backend_.view(subUpdate_, lastUpdOff, uint64_t{H} * sizeof(uint16_t));
-          const metal::MetalBuffer lastAdd =
-              hasAdd ? backend_.view(routedOut_, lastUpdOff, uint64_t{H} * sizeof(uint16_t)) : lastUpd;
-          ops::resident::addWideWriteReadRms(graph, lastStream, lastUpd, lastAdd, l.hcFfnMix, l.hcFfnWrite, hcHeadRead_,
-                                             outputNorm_, lastNormOut_, hcHeadRead_, outputNorm_, lastNormOut_,
-                                             NemoWideReadParams{1, H, config_.rmsEps, 0u, hasAdd});
-        }
-      }
-    }
-
-    // 3. LM head + GPU argmax (final row for normal chunk, or all rows for verify).
-    if (computeLogits) {
-      addLinear(graph, lastNormOut_, lmHead_, logitsF32_, logitRows);
-      ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, argmaxAllowMasks, kArgmaxGroups);
+    addTargetForward(graph, rows, computeLogits, logitRows, argmaxAllowMasks, verifyMode, useAneMixer, useAneFfn,
+                     readoutDst);
+    if (hasMtp_ && position_ + rows > 1u) {
+      const uint32_t skip = (position_ == 0u) ? 1u : 0u;
+      const uint32_t syncCount = rows - skip;
+      ops::resident::addPackMtpCache(graph, tokensBuf_, readoutDst, prevReadout_, mtpCacheTokens_, mtpCacheHidden_,
+                                     NemoMtpPackParams{syncCount, skip, H});
+      addMtpPredict(graph, mtpCacheTokens_, mtpCacheHidden_, position_ + skip, syncCount, true);
     }
   } catch (const std::exception &e) {
     if (useAneMixer) aneMixer_->cancelPending(e.what());
@@ -1403,11 +1686,58 @@ NemoPendingCommand NemoChonkModel::submitForward(std::span<const uint32_t> token
   if (useAneMixer && aneMixer_->hasJobs()) aneMixer_->enqueuePending();
   if (useAneFfn && aneFfn_->hasJobs()) aneFfn_->enqueuePending();
   metal::Command command = graph.command();
-  // ANE offload splits a prefill chunk into >100 short hostBeside command buffers;
-  // allow the residency heartbeat to keep all resident layer weights wired across them.
   command.renewResidency = useAneMixer || useAneFfn;
   metal::CommandTicket ticket = backend_.submitCommandAsync(command, std::move(completion));
   return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn};
+}
+
+NemoPendingCommand NemoChonkModel::submitVerifyMtp(uint32_t anchorToken, uint32_t draftDepth,
+                                                   std::span<const uint32_t> pages, uint32_t allowMask,
+                                                   metal::CommandCompletion completion) {
+  if (!hasMtp_ || position_ == 0u) throw std::logic_error("MTP verify unavailable at current state");
+  if (draftDepth == 0u || draftDepth > 3u) throw std::invalid_argument("invalid MTP draft depth");
+  const uint32_t totalRows = 1u + draftDepth;
+  if (position_ + totalRows > options_.maxSeqLen) throw std::runtime_error("NemoChonk sequence exceeds maxSeqLen");
+  if (anchorToken >= config_.vocab) throw std::invalid_argument("NemoChonk anchor token id outside vocabulary");
+  if (!pages.empty()) {
+    const size_t needed = (uint64_t{position_} + totalRows + kv::kPageTokens - 1) / kv::kPageTokens;
+    if (pages.size() < needed) throw std::invalid_argument("NemoChonk page table too short");
+    pages = pages.first(needed);
+    for (uint32_t p : pages) {
+      if (p >= totalPages_) throw std::invalid_argument("NemoChonk cache page out of range");
+    }
+    std::memcpy(pageTableBuf_.contents(), pages.data(), pages.size_bytes());
+  }
+
+  pendingVerifyRows_ = 0;
+  auto *tokPtr = static_cast<uint32_t *>(tokensBuf_.contents());
+  tokPtr[0] = anchorToken;
+
+  metal::CommandGraph graph(1024);
+  const uint32_t H = config_.hidden;
+  for (uint32_t j = 0; j < draftDepth; ++j) {
+    const metal::MetalBuffer tokView = backend_.view(tokensBuf_, uint64_t{j} * sizeof(uint32_t), sizeof(uint32_t));
+    const metal::MetalBuffer &hidView = (j == 0u) ? prevReadout_ : mtpHeadOut_;
+    const metal::MetalBuffer outTokView =
+        backend_.view(tokensBuf_, uint64_t{j + 1u} * sizeof(uint32_t), sizeof(uint32_t));
+    addMtpPredict(graph, tokView, hidView, position_ + j, 1u, false);
+    addLinear(graph, mtpHeadOut_, lmHead_, logitsF32_, 1u);
+    ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, allowMask, kArgmaxGroups);
+    ops::resident::addArgmaxFinish(graph, argmaxBuf_, outTokView, config_.vocab, 0u, kArgmaxGroups);
+  }
+
+  std::array<uint32_t, 4> verifyMasks{allowMask, allowMask, allowMask, allowMask};
+  addTargetForward(graph, totalRows, true, totalRows, std::span<const uint32_t>(verifyMasks).first(totalRows), true,
+                   false, false, lastNormOut_);
+
+  // Slot `position_` was already written truthfully by step j=0 using (anchor, prevReadout_).
+  // Resync slots `position_ + 1 .. position_ + draftDepth` with true target readouts `lastNormOut_[0..D-1]`.
+  ops::resident::addPackMtpCache(graph, tokensBuf_, lastNormOut_, prevReadout_, mtpCacheTokens_, mtpCacheHidden_,
+                                 NemoMtpPackParams{draftDepth, 1u, H});
+  addMtpPredict(graph, mtpCacheTokens_, mtpCacheHidden_, position_ + 1u, draftDepth, true);
+
+  metal::CommandTicket ticket = backend_.submitCommandAsync(graph.command(), std::move(completion));
+  return NemoPendingCommand{std::move(ticket), totalRows, false, false};
 }
 
 NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
@@ -1419,6 +1749,11 @@ NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
   }
   if (!okFfn) {
     throw std::runtime_error("NemoChonk ANE FFN failed: " + aneFfn_->reason());
+  }
+  if (hasMtp_ && pending.rows > 0u) {
+    const size_t rowBytes = size_t{config_.hidden} * sizeof(uint16_t);
+    const auto *src = static_cast<const uint8_t *>(prefillReadouts_.contents());
+    std::memcpy(prevReadout_.contents(), src + size_t{pending.rows - 1u} * rowBytes, rowBytes);
   }
   position_ += pending.rows;
   return {t.gpuSeconds, t.wallSeconds};
@@ -1445,6 +1780,12 @@ void NemoChonkModel::captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst
     std::memcpy(dst.data() + off, ssmBase + size_t{rowIndex} * ssmBytes, ssmBytes);
     off += ssmBytes;
   }
+  if (hasMtp_) {
+    const size_t rowBytes = prevReadout_.sizeBytes();
+    const auto *src = static_cast<const uint8_t *>(lastNormOut_.contents());
+    std::memcpy(dst.data() + off, src + size_t{rowIndex} * rowBytes, rowBytes);
+    off += rowBytes;
+  }
 }
 
 void NemoChonkModel::commitVerify(uint32_t acceptedRows) {
@@ -1461,9 +1802,18 @@ void NemoChonkModel::commitVerify(uint32_t acceptedRows) {
       const auto *ssmBase = static_cast<const uint8_t *>(gdpVerifySnaps_[i].ssmSnaps.contents());
       std::memcpy(gdpStates_[i].ssmState.contents(), ssmBase + slot * ssmBytes, ssmBytes);
     }
+    if (hasMtp_) {
+      const size_t rowBytes = prevReadout_.sizeBytes();
+      const auto *src = static_cast<const uint8_t *>(lastNormOut_.contents());
+      std::memcpy(prevReadout_.contents(), src + slot * rowBytes, rowBytes);
+    }
     position_ += acceptedRows;
   }
   pendingVerifyRows_ = 0;
+}
+
+uint32_t NemoChonkModel::draftedToken(uint32_t index) const noexcept {
+  return static_cast<const uint32_t *>(tokensBuf_.contents())[1u + index];
 }
 
 NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bool computeLogits) {

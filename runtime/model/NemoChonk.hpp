@@ -67,6 +67,7 @@ struct NemoChonkOptions final {
   uint32_t aneDenseFfnBlocks = 3;  // Blocks of aneFfnBlockCols per Dense FFN layer (3072 ANE / 9216 GPU balanced)
   uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1024 ANE / 3072 GPU balanced)
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
+  bool enableMtp = true;           // Load companion blk.40 MTP predictor when present in directory
 };
 
 struct NemoChonkStepStats final {
@@ -117,6 +118,7 @@ public:
   [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled,
                                                           NemoKvFormat format = NemoKvFormat::BFloat16) noexcept;
   [[nodiscard]] static std::vector<std::filesystem::path> findGgufsInDirectory(const std::filesystem::path &path);
+  [[nodiscard]] static std::optional<std::filesystem::path> findMtpGgufInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
   static void inspect(const std::filesystem::path &targetDir);
 
@@ -138,6 +140,11 @@ public:
   }
   [[nodiscard]] const ops::AneNemoMixer *aneMixer() const noexcept { return aneMixer_.get(); }
   [[nodiscard]] const ops::AneNemoFfn *aneFfn() const noexcept { return aneFfn_.get(); }
+  [[nodiscard]] bool hasMtp() const noexcept { return hasMtp_; }
+  [[nodiscard]] uint64_t kvBytesPerPage() const noexcept {
+    return pageBytes(options_.kvFormat) +
+           (hasMtp_ ? 1ULL * kv::kPageTokens * (2ULL * 256u * 2u + 128u * 2u) : 0ULL);
+  }
   [[nodiscard]] NemoAneStats aneStats() const;
   [[nodiscard]] WeightMemory &weightMemory() noexcept;
 
@@ -166,9 +173,15 @@ public:
                                                 std::span<const uint32_t> pages,
                                                 std::span<const uint32_t> allowMasks,
                                                 metal::CommandCompletion completion = {});
+  // Propose draftDepth (1..3) tokens via native MTP blk.40, verify [anchor, d1..dD] on target,
+  // and resync MTP KV slots all within one GPU command submission.
+  [[nodiscard]] NemoPendingCommand submitVerifyMtp(uint32_t anchorToken, uint32_t draftDepth,
+                                                   std::span<const uint32_t> pages, uint32_t allowMask,
+                                                   metal::CommandCompletion completion = {});
   NemoChonkStepStats finishVerify(NemoPendingCommand &pending);
   void captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst) const;
   void commitVerify(uint32_t acceptedRows);
+  [[nodiscard]] uint32_t draftedToken(uint32_t index) const noexcept;
 
   // Prefill a sequence of prompt tokens (chunked into <= maxChunkRows commands).
   // Computes FP32 logits for the final token of the sequence.
@@ -237,13 +250,39 @@ private:
     metal::MetalBuffer ikScales; // UE8M0    [totalPositions]
   };
 
+  struct MtpWeights final {
+    metal::MetalBuffer image;
+    metal::MetalBuffer enorm, hnorm, sharedHeadNorm;
+    ops::Projection ehProj;
+    metal::MetalBuffer attnNorm;
+    ops::Projection dsaQkv, dsaWo, indexerQB, indexerK;
+    ops::QuantizedSegment indexerProj;
+    metal::MetalBuffer idxQNormW, idxQNormB, idxKNormW, idxKNormB;
+    metal::MetalBuffer ffnNorm, ffnPreExpNorm, ffnRoutedNorm, expProbsB;
+    ops::QuantizedSegment router;
+    ops::Projection latentDown, latentUp, sharedUp, sharedDown;
+    ops::QuantizedSegment routedUp, routedDown;
+    ops::ExpertChunks expertChunks;
+  };
+
   void loadWeights(const std::vector<std::filesystem::path> &ggufPaths);
+  void loadMtpWeights();
   void allocateStateAndScratch();
   void initAneMixer();
   void initAneFfn();
   void releaseAne();
   void restoreAne();
   void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
+  void addShortcutMoeWeights(metal::CommandGraph &graph, const metal::MetalBuffer &expProbsB,
+                             const ops::QuantizedSegment &router, const ops::Projection &latentDown,
+                             const ops::Projection &latentUp, const ops::ExpertChunks &expertChunks,
+                             const metal::MetalBuffer &ffnRoutedNorm, uint32_t upFmt, uint32_t dnFmt,
+                             uint32_t rows) const;
+  void addMtpPredict(metal::CommandGraph &graph, const metal::MetalBuffer &tokBuf, const metal::MetalBuffer &hidBuf,
+                     uint32_t physicalPos, uint32_t rows, bool cacheOnly) const;
+  void addTargetForward(metal::CommandGraph &graph, uint32_t rows, bool computeLogits, uint32_t logitRows,
+                        std::span<const uint32_t> argmaxAllowMasks, bool verifyMode, bool useAneMixer,
+                        bool useAneFfn, const metal::MetalBuffer &readoutDst) const;
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
   NemoPendingCommand submitForward(std::span<const uint32_t> tokens, bool computeLogits, uint32_t logitRows,
                                    std::span<const uint32_t> pages, metal::CommandCompletion completion,
@@ -275,6 +314,10 @@ private:
   std::vector<GdpState> gdpStates_;
   std::vector<GdpVerifySnap> gdpVerifySnaps_;
   std::vector<DsaState> dsaStates_;
+  std::filesystem::path modelSourcePath_;
+  bool hasMtp_ = false;
+  MtpWeights mtp_{};
+  DsaState mtpState_{};
 
   // Shared constant buffers for MoE.
   metal::MetalBuffer slotTable_;
@@ -324,6 +367,14 @@ private:
   metal::MetalBuffer moeNormed_;
   ops::MoeScratch moeScratch_{};
   ops::LinearScratch linearScratch_{};
+  metal::MetalBuffer prefillReadouts_;
+  metal::MetalBuffer prevReadout_;
+  metal::MetalBuffer mtpEmb_;
+  metal::MetalBuffer mtpPair_;
+  metal::MetalBuffer mtpResid_;
+  metal::MetalBuffer mtpHeadOut_;
+  metal::MetalBuffer mtpCacheTokens_;
+  metal::MetalBuffer mtpCacheHidden_;
   std::unique_ptr<ops::AneNemoMixer> aneMixer_;
   std::unique_ptr<ops::AneNemoFfn> aneFfn_;
 

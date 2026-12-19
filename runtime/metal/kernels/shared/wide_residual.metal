@@ -541,3 +541,85 @@ kernel void nemo_rmsnorm_bf16(device const bfloat *src [[buffer(0)]],
     y[d] = bfloat(float(x[d]) * inv * weight[d]);
   }
 }
+
+// Form [RMSNorm(emb, enorm), RMSNorm(hidden, hnorm)] in [rows, 2 * width] BF16 for MTP eh_proj.
+// Grid: (2, rows, 1), TG: (256, 1, 1).
+kernel void nemo_mtp_pair_norm(device const bfloat *emb [[buffer(0)]],
+                               device const bfloat *hidden [[buffer(1)]],
+                               device const float *enorm [[buffer(2)]],
+                               device const float *hnorm [[buffer(3)]],
+                               device bfloat *dst [[buffer(4)]],
+                               constant NemoNormParams &p [[buffer(5)]],
+                               uint2 grid_pos [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  const uint part = grid_pos.x;
+  const uint row = grid_pos.y;
+  if (part >= 2u || row >= p.rows) return;
+  device const bfloat *x = (part == 0u ? emb : hidden) + ulong(row) * p.width;
+  device const float *w = (part == 0u) ? enorm : hnorm;
+  device bfloat *y = dst + (ulong(row) * 2u + part) * p.width;
+
+  float sq = 0.0f;
+  for (uint d = tid; d < p.width; d += 256u) {
+    const float v = float(x[d]);
+    sq += v * v;
+  }
+  const float inv = rms_inverse_of_sums<8>(sq, p.width, red, tid, lane, sg, p.eps);
+  for (uint d = tid; d < p.width; d += 256u) {
+    y[d] = bfloat(float(x[d]) * inv * w[d]);
+  }
+}
+
+// Reduce NemoArgmaxPartial[groups] on GPU into a single uint32_t token id (for recursive MTP chaining).
+// Grid: (1, 1, 1), TG: (32, 1, 1).
+kernel void nemo_argmax_finish(device const NemoArgmaxPartial *partials [[buffer(0)]],
+                               device uint *out_token [[buffer(1)]],
+                               constant NemoArgmaxFinishParams &p [[buffer(2)]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  device const NemoArgmaxPartial *row_p = partials + ulong(p.row) * p.groups;
+  float best_v = -INFINITY;
+  uint best_i = 0xFFFFFFFFu;
+  for (uint g = tid; g < p.groups; g += 32u) {
+    const float v = row_p[g].val;
+    const uint idx = row_p[g].idx;
+    if (!isfinite(v)) {
+      best_v = INFINITY;
+      best_i = 0xFFFFFFFFu;
+    } else if (best_v != INFINITY && (v > best_v || (v == best_v && idx < best_i))) {
+      best_v = v;
+      best_i = idx;
+    }
+  }
+  const float max_v = simd_max(best_v);
+  const uint cand = (max_v == INFINITY) ? 0xFFFFFFFFu : ((best_v == max_v) ? best_i : 0xFFFFFFFFu);
+  const uint win = (max_v == INFINITY) ? 0xFFFFFFFFu : simd_min(cand);
+  if (tid == 0u) {
+    out_token[0] = (win < p.vocab) ? win : 0u;
+  }
+}
+
+// Pack (token, prev_readout) pairs into contiguous MTP KV-sync input buffers.
+// Grid: (count, 1, 1), TG: (256, 1, 1).
+kernel void nemo_pack_mtp_cache(device const uint *src_tokens [[buffer(0)]],
+                                device const bfloat *readouts [[buffer(1)]],
+                                device const bfloat *prev_readout [[buffer(2)]],
+                                device uint *dst_tokens [[buffer(3)]],
+                                device bfloat *dst_hidden [[buffer(4)]],
+                                constant NemoMtpPackParams &p [[buffer(5)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  const uint k = group;
+  if (k >= p.count) return;
+  if (tid == 0u) {
+    dst_tokens[k] = src_tokens[k + p.skip];
+  }
+  device const bfloat *src_h =
+      (!p.skip && k == 0u) ? prev_readout : (readouts + ulong(k + p.skip - 1u) * p.width);
+  device bfloat *dst_h = dst_hidden + ulong(k) * p.width;
+  for (uint d = tid; d < p.width; d += 256u) {
+    dst_h[d] = src_h[d];
+  }
+}

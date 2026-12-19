@@ -86,6 +86,35 @@ void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, cons
   graph.add("nemo_layernorm_bf16", {in, weight, bias, out}, params, {params.rows, 1, 1}, {256, 1, 1});
 }
 
+void addRmsNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, const metal::MetalBuffer &weight,
+                const metal::MetalBuffer &out, const NemoNormParams &params) {
+  graph.add("nemo_rmsnorm_bf16", {in, weight, out}, params, {params.rows, 1, 1}, {256, 1, 1});
+}
+
+void addBf16AddInplace(metal::CommandGraph &graph, const metal::MetalBuffer &dst, const metal::MetalBuffer &src,
+                       uint64_t count) {
+  graph.add("nemo_bf16_add_inplace", {dst, src}, count, {(count + 1023) / 1024, 1, 1}, {256, 1, 1});
+}
+
+void addMtpPairNorm(metal::CommandGraph &graph, const metal::MetalBuffer &emb, const metal::MetalBuffer &hidden,
+                    const metal::MetalBuffer &eNorm, const metal::MetalBuffer &hNorm, const metal::MetalBuffer &dst,
+                    const NemoNormParams &params) {
+  graph.add("nemo_mtp_pair_norm", {emb, hidden, eNorm, hNorm, dst}, params, {2, params.rows, 1}, {256, 1, 1});
+}
+
+void addArgmaxFinish(metal::CommandGraph &graph, const metal::MetalBuffer &partials, const metal::MetalBuffer &outToken,
+                     uint32_t vocab, uint32_t row, uint32_t groups) {
+  graph.add("nemo_argmax_finish", {partials, outToken}, NemoArgmaxFinishParams{vocab, row, groups}, {1, 1, 1},
+            {32, 1, 1});
+}
+
+void addPackMtpCache(metal::CommandGraph &graph, const metal::MetalBuffer &srcTokens, const metal::MetalBuffer &readouts,
+                     const metal::MetalBuffer &prevReadout, const metal::MetalBuffer &dstTokens,
+                     const metal::MetalBuffer &dstHidden, const NemoMtpPackParams &params) {
+  graph.add("nemo_pack_mtp_cache", {srcTokens, readouts, prevReadout, dstTokens, dstHidden}, params,
+            {params.count, 1, 1}, {256, 1, 1});
+}
+
 namespace {
 constexpr uint32_t kTopkScratchWords = 2180u;
 
@@ -97,12 +126,12 @@ void addDsaIndexerTopkDispatches(metal::CommandGraph &graph, const metal::MetalB
     const uint32_t groups = std::clamp((maxN + 1023u) / 1024u, 1u, 64u);
     for (uint32_t pass = 0; pass < 3u; ++pass) {
       const NemoDsaTopkPassParams tp{params.first_pos, params.top_k, groups, pass,
-                                     params.q_rows, params.score_stride, kTopkScratchWords};
+                                     params.q_rows, params.score_stride, kTopkScratchWords, params.min_pos};
       graph.add("nemo_dsa_topk_decode_hist", {scores, topkScratch}, tp, {groups, params.q_rows, 1}, {256, 1, 1});
       graph.add("nemo_dsa_topk_decode_step", {topkScratch}, tp, {1, params.q_rows, 1}, {256, 1, 1});
     }
     const NemoDsaTopkPassParams gp{params.first_pos, params.top_k, groups, 0u,
-                                   params.q_rows, params.score_stride, kTopkScratchWords};
+                                   params.q_rows, params.score_stride, kTopkScratchWords, params.min_pos};
     graph.add("nemo_dsa_topk_decode_count", {scores, topkScratch}, gp, {groups, params.q_rows, 1}, {256, 1, 1});
     graph.add("nemo_dsa_topk_decode_scatter", {scores, topkScratch, topk}, gp, {groups, params.q_rows, 1}, {256, 1, 1});
   } else {

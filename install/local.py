@@ -162,6 +162,17 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
                 "a resident target takes no external draft or adapter"
             )
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
+    if inspected.family.draft_repo is None:
+        mtp_dir = target if target.is_dir() else target.parent
+        mtp_candidates = sorted(
+            p
+            for p in mtp_dir.iterdir()
+            if p.is_file()
+            and p.suffix == ".gguf"
+            and (p.name.lower().startswith("mtp-") or p.name.lower() == "mtp.gguf")
+        )
+        if mtp_candidates:
+            files["predictor/mtp.gguf"] = mtp_candidates[0]
     files |= adapter
     record = upstream.assembly_record(
         str(target), inspected, source, repo, tokenizer=tokenizer
