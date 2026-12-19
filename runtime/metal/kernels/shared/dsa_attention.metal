@@ -506,29 +506,37 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
   }
 }
 
-// Scratch layout for multi-TG decode radix top-K (uint32_t array):
+// Scratch layout for multi-TG decode/verify radix top-K (2180 uint32_t words per row):
 //   [0 .. 2047]    : global histogram (2048 bins, kept zeroed between calls)
 //   [2048]         : prefix
 //   [2049]         : prefix_mask
 //   [2050]         : rem
-//   [2051]         : out_count
+//   [2051]         : unused
 //   [2052 .. 2115] : tg_ties[0..63]
+//   [2116 .. 2179] : tg_gt[0..63]
 constant constexpr uint kTopkStateBase = 2048u;
 constant constexpr uint kTopkTiesBase = 2052u;
+constant constexpr uint kTopkGtBase = 2116u;
 
-// Pass 0/1/2 histogram across G threadgroups for q_rows=1 decode.
+// Pass 0/1/2 histogram across G threadgroups for q_rows = 1..NEMO_MAX_VERIFY_ROWS.
 // Uses 2-way replicated TG histograms (16 KiB -> 2 TGs/core on Apple7), coalesced float4 loads,
 // and a simd_sum zero-score fast path (skipping TG atomics for ReLU-zeroed scores).
-// Grid: (groups, 1, 1), TG: (256, 1, 1).
+// Grid: (groups, q_rows, 1), TG: (256, 1, 1).
 kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
                                       device atomic_uint *scratch [[buffer(1)]],
                                       constant NemoDsaTopkPassParams &p [[buffer(2)]],
-                                      uint group [[threadgroup_position_in_grid]],
+                                      uint2 grid_pos [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]]) {
   threadgroup atomic_uint tg_hist[2][2048];
-  const uint n = p.first_pos + 1u;
-  if (n <= p.top_k || group >= p.groups) return;
+  const uint group = grid_pos.x;
+  const uint r = grid_pos.y;
+  if (r >= p.q_rows || group >= p.groups) return;
+  const uint n = p.first_pos + r + 1u;
+  if (n <= p.top_k) return;
+
+  device const float *row_scores = scores + ulong(r) * p.score_stride;
+  device atomic_uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
 
   const uint shift = (p.pass == 0u) ? 21u : ((p.pass == 1u) ? 10u : 0u);
   const uint nbins = (p.pass == 2u) ? 1024u : 2048u;
@@ -541,20 +549,20 @@ kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint prefix = (p.pass == 0u) ? 0u : atomic_load_explicit(&scratch[kTopkStateBase + 0u], memory_order_relaxed);
-  const uint pmask = (p.pass == 0u) ? 0u : atomic_load_explicit(&scratch[kTopkStateBase + 1u], memory_order_relaxed);
+  const uint prefix = (p.pass == 0u) ? 0u : atomic_load_explicit(&row_scratch[kTopkStateBase + 0u], memory_order_relaxed);
+  const uint pmask = (p.pass == 0u) ? 0u : atomic_load_explicit(&row_scratch[kTopkStateBase + 1u], memory_order_relaxed);
   const uint chunk = ((n + p.groups - 1u) / p.groups + 3u) & ~3u;
   const uint s0 = min(n, group * chunk);
   const uint s1 = min(n, s0 + chunk);
 
   if (s0 < s1) {
     const uint count = s1 - s0;
-    const bool aligned = (reinterpret_cast<ulong>(scores + s0) & 15u) == 0u;
+    const bool aligned = (reinterpret_cast<ulong>(row_scores + s0) & 15u) == 0u;
     if (p.pass == 0u) {
       uint zeros = 0u;
       if (aligned) {
         const uint quads = count >> 2;
-        device const float4 *s4 = reinterpret_cast<device const float4 *>(scores + s0);
+        device const float4 *s4 = reinterpret_cast<device const float4 *>(row_scores + s0);
         for (uint q = tid; q < quads; q += 256u) {
           const float4 v = s4[q];
 #pragma unroll
@@ -566,13 +574,13 @@ kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
         }
         const uint tail = s0 + (quads << 2) + tid;
         if (tail < s1) {
-          const uint key = nemo_float_to_ordered(scores[tail]);
+          const uint key = nemo_float_to_ordered(row_scores[tail]);
           if (key == 0x80000000u) ++zeros;
           else atomic_fetch_add_explicit(&tg_hist[replica][key >> 21], 1u, memory_order_relaxed);
         }
       } else {
         for (uint i = s0 + tid; i < s1; i += 256u) {
-          const uint key = nemo_float_to_ordered(scores[i]);
+          const uint key = nemo_float_to_ordered(row_scores[i]);
           if (key == 0x80000000u) ++zeros;
           else atomic_fetch_add_explicit(&tg_hist[replica][key >> 21], 1u, memory_order_relaxed);
         }
@@ -581,7 +589,7 @@ kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
       if (lane == 0u && zeros) atomic_fetch_add_explicit(&tg_hist[0][1024u], zeros, memory_order_relaxed);
     } else if (aligned) {
       const uint quads = count >> 2;
-      device const float4 *s4 = reinterpret_cast<device const float4 *>(scores + s0);
+      device const float4 *s4 = reinterpret_cast<device const float4 *>(row_scores + s0);
       for (uint q = tid; q < quads; q += 256u) {
         const float4 v = s4[q];
 #pragma unroll
@@ -594,14 +602,14 @@ kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
       }
       const uint tail = s0 + (quads << 2) + tid;
       if (tail < s1) {
-        const uint key = nemo_float_to_ordered(scores[tail]);
+        const uint key = nemo_float_to_ordered(row_scores[tail]);
         if ((key & pmask) == prefix) {
           atomic_fetch_add_explicit(&tg_hist[replica][(key >> shift) & bin_mask], 1u, memory_order_relaxed);
         }
       }
     } else {
       for (uint i = s0 + tid; i < s1; i += 256u) {
-        const uint key = nemo_float_to_ordered(scores[i]);
+        const uint key = nemo_float_to_ordered(row_scores[i]);
         if ((key & pmask) == prefix) {
           atomic_fetch_add_explicit(&tg_hist[replica][(key >> shift) & bin_mask], 1u, memory_order_relaxed);
         }
@@ -613,20 +621,25 @@ kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
   for (uint b = tid; b < nbins; b += 256u) {
     const uint c = atomic_load_explicit(&tg_hist[0][b], memory_order_relaxed) +
                    atomic_load_explicit(&tg_hist[1][b], memory_order_relaxed);
-    if (c) atomic_fetch_add_explicit(&scratch[b], c, memory_order_relaxed);
+    if (c) atomic_fetch_add_explicit(&row_scratch[b], c, memory_order_relaxed);
   }
 }
 
-// Single-TG reduction over global_hist[0..nbins-1] + instant reset to zero.
-// Grid: (1, 1, 1), TG: (256, 1, 1).
+// Single-TG reduction per row over global_hist[0..nbins-1] + instant reset to zero.
+// Grid: (1, q_rows, 1), TG: (256, 1, 1).
 kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
                                       constant NemoDsaTopkPassParams &p [[buffer(1)]],
+                                      uint2 grid_pos [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup uint sg_totals[8];
-  const uint n = p.first_pos + 1u;
+  const uint r = grid_pos.y;
+  if (r >= p.q_rows) return;
+  const uint n = p.first_pos + r + 1u;
   if (n <= p.top_k) return;
+
+  device uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
 
   const uint shift = (p.pass == 0u) ? 21u : ((p.pass == 1u) ? 10u : 0u);
   const uint nbins = (p.pass == 2u) ? 1024u : 2048u;
@@ -637,8 +650,8 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
   const uint b_hi = nbins - 1u - tid * per_thread;
   for (uint k = 0; k < per_thread; ++k) {
     const uint b = b_hi - k;
-    const uint c = scratch[b];
-    scratch[b] = 0u;
+    const uint c = row_scratch[b];
+    row_scratch[b] = 0u;
     local_c[k] = c;
     my_sum += c;
   }
@@ -651,11 +664,11 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
   for (uint s = 0; s < sg; ++s) sg_before += sg_totals[s];
   const uint before = sg_before + sg_ex;
 
-  const uint prefix = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 0u];
-  const uint pmask = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 1u];
-  const uint rem = (p.pass == 0u) ? p.top_k : scratch[kTopkStateBase + 2u];
+  const uint prefix = (p.pass == 0u) ? 0u : row_scratch[kTopkStateBase + 0u];
+  const uint pmask = (p.pass == 0u) ? 0u : row_scratch[kTopkStateBase + 1u];
+  const uint rem = (p.pass == 0u) ? p.top_k : row_scratch[kTopkStateBase + 2u];
   if (p.pass == 0u && tid == 0u) {
-    scratch[kTopkStateBase + 3u] = 0u;
+    row_scratch[kTopkStateBase + 3u] = 0u;
   }
 
   if (before < rem && rem <= before + my_sum) {
@@ -663,9 +676,9 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
     for (uint k = 0; k < per_thread; ++k) {
       if (cum + local_c[k] >= rem) {
         const uint chosen = b_hi - k;
-        scratch[kTopkStateBase + 0u] = prefix | (chosen << shift);
-        scratch[kTopkStateBase + 1u] = pmask | ((nbins - 1u) << shift);
-        scratch[kTopkStateBase + 2u] = rem - cum;
+        row_scratch[kTopkStateBase + 0u] = prefix | (chosen << shift);
+        row_scratch[kTopkStateBase + 1u] = pmask | ((nbins - 1u) << shift);
+        row_scratch[kTopkStateBase + 2u] = rem - cum;
         break;
       }
       cum += local_c[k];
@@ -673,118 +686,149 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
   }
 }
 
-// Multi-TG scatter of indices strictly > threshold + per-TG tie counts.
-// Grid: (groups, 1, 1), TG: (256, 1, 1).
-kernel void nemo_dsa_topk_decode_gather_gt(device const float *scores [[buffer(0)]],
-                                           device atomic_uint *scratch [[buffer(1)]],
-                                           device uint *topk_idx [[buffer(2)]],
-                                           constant NemoDsaTopkPassParams &p [[buffer(3)]],
-                                           uint group [[threadgroup_position_in_grid]],
-                                           uint tid [[thread_index_in_threadgroup]],
-                                           uint lane [[thread_index_in_simdgroup]],
-                                           uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_totals[8];
-  threadgroup uint shared_base;
-  const uint n = p.first_pos + 1u;
-  if (n <= p.top_k || group >= p.groups) return;
+// Per-group count of strictly > threshold and == threshold per query row (deterministic scatter prep).
+// Grid: (groups, q_rows, 1), TG: (256, 1, 1).
+kernel void nemo_dsa_topk_decode_count(device const float *scores [[buffer(0)]],
+                                       device uint *scratch [[buffer(1)]],
+                                       constant NemoDsaTopkPassParams &p [[buffer(2)]],
+                                       uint2 grid_pos [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint sg_gt[8];
+  threadgroup uint sg_eq[8];
+  const uint group = grid_pos.x;
+  const uint r = grid_pos.y;
+  if (r >= p.q_rows || group >= p.groups) return;
+  const uint n = p.first_pos + r + 1u;
+  if (n <= p.top_k) return;
 
-  const uint threshold = atomic_load_explicit(&scratch[kTopkStateBase + 0u], memory_order_relaxed);
+  device const float *row_scores = scores + ulong(r) * p.score_stride;
+  device uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
+
+  const uint threshold = row_scratch[kTopkStateBase + 0u];
   const uint chunk = ((n + p.groups - 1u) / p.groups + 3u) & ~3u;
   const uint s0 = min(n, group * chunk);
   const uint s1 = min(n, s0 + chunk);
 
+  uint gt_local = 0u;
   uint eq_local = 0u;
-  for (uint base = s0; base < s1; base += 256u) {
-    const uint idx = base + tid;
-    const bool valid = idx < s1;
-    const uint key = valid ? nemo_float_to_ordered(scores[idx]) : 0u;
-    const uint is_gt = (valid && key > threshold) ? 1u : 0u;
-    eq_local += (valid && key == threshold) ? 1u : 0u;
-
-    const uint sg_rank = simd_prefix_exclusive_sum(is_gt);
-    if (lane == 31u) sg_totals[sg] = sg_rank + is_gt;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint block_prefix = 0u;
-    uint chunk_total = 0u;
-    for (uint s = 0; s < 8u; ++s) {
-      if (s < sg) block_prefix += sg_totals[s];
-      chunk_total += sg_totals[s];
-    }
-    if (chunk_total > 0u) {
-      if (tid == 0u) {
-        shared_base = atomic_fetch_add_explicit(&scratch[kTopkStateBase + 3u], chunk_total, memory_order_relaxed);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (is_gt) {
-        const uint dst = shared_base + block_prefix + sg_rank;
-        if (dst < p.top_k) topk_idx[dst] = idx;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+  for (uint i = s0 + tid; i < s1; i += 256u) {
+    const uint key = nemo_float_to_ordered(row_scores[i]);
+    gt_local += (key > threshold) ? 1u : 0u;
+    eq_local += (key == threshold) ? 1u : 0u;
   }
 
-  const uint sg_eq = simd_sum(eq_local);
-  if (lane == 0u) sg_totals[sg] = sg_eq;
+  const uint sg_g = simd_sum(gt_local);
+  const uint sg_e = simd_sum(eq_local);
+  if (lane == 0u) {
+    sg_gt[sg] = sg_g;
+    sg_eq[sg] = sg_e;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
   if (tid == 0u) {
-    uint tot = 0u;
-    for (uint s = 0; s < 8u; ++s) tot += sg_totals[s];
-    atomic_store_explicit(&scratch[kTopkTiesBase + group], tot, memory_order_relaxed);
+    uint tot_gt = 0u;
+    uint tot_eq = 0u;
+    for (uint s = 0; s < 8u; ++s) {
+      tot_gt += sg_gt[s];
+      tot_eq += sg_eq[s];
+    }
+    row_scratch[kTopkGtBase + group] = tot_gt;
+    row_scratch[kTopkTiesBase + group] = tot_eq;
   }
 }
 
-// Multi-TG deterministic ascending-index scatter of ties (== threshold).
-// Grid: (groups, 1, 1), TG: (256, 1, 1).
-kernel void nemo_dsa_topk_decode_gather_eq(device const float *scores [[buffer(0)]],
-                                           device const uint *scratch [[buffer(1)]],
-                                           device uint *topk_idx [[buffer(2)]],
-                                           constant NemoDsaTopkPassParams &p [[buffer(3)]],
-                                           uint group [[threadgroup_position_in_grid]],
-                                           uint tid [[thread_index_in_threadgroup]],
-                                           uint lane [[thread_index_in_simdgroup]],
-                                           uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_totals[8];
-  const uint n = p.first_pos + 1u;
-  if (n <= p.top_k || group >= p.groups) return;
+// Deterministic ascending-index scatter of strictly > threshold and == threshold ties per query row.
+// Grid: (groups, q_rows, 1), TG: (256, 1, 1).
+kernel void nemo_dsa_topk_decode_scatter(device const float *scores [[buffer(0)]],
+                                         device const uint *scratch [[buffer(1)]],
+                                         device uint *topk_idx [[buffer(2)]],
+                                         constant NemoDsaTopkPassParams &p [[buffer(3)]],
+                                         uint2 grid_pos [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint sg_gt[8];
+  threadgroup uint sg_eq[8];
+  const uint group = grid_pos.x;
+  const uint r = grid_pos.y;
+  if (r >= p.q_rows || group >= p.groups) return;
+  const uint n = p.first_pos + r + 1u;
+  if (n <= p.top_k) return;
 
-  const uint my_ties = scratch[kTopkTiesBase + group];
-  const uint rem = scratch[kTopkStateBase + 2u];
-  if (my_ties == 0u || rem == 0u) return;
+  device const float *row_scores = scores + ulong(r) * p.score_stride;
+  device const uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
+  device uint *row_topk = topk_idx + ulong(r) * p.top_k;
 
-  uint before_ties = 0u;
-  for (uint g = 0; g < group; ++g) before_ties += scratch[kTopkTiesBase + g];
-  if (before_ties >= rem) return;
+  const uint rem = row_scratch[kTopkStateBase + 2u];
+  const uint my_gt = row_scratch[kTopkGtBase + group];
+  const uint my_ties = row_scratch[kTopkTiesBase + group];
+  if (my_gt == 0u && (my_ties == 0u || rem == 0u)) return;
 
-  const uint threshold = scratch[kTopkStateBase + 0u];
-  const uint gt_total = scratch[kTopkStateBase + 3u];
+  uint gt_before = 0u;
+  uint gt_total = 0u;
+  uint eq_before = 0u;
+  for (uint g = 0u; g < p.groups; ++g) {
+    const uint g_cnt = row_scratch[kTopkGtBase + g];
+    const uint e_cnt = row_scratch[kTopkTiesBase + g];
+    if (g < group) {
+      gt_before += g_cnt;
+      eq_before += e_cnt;
+    }
+    gt_total += g_cnt;
+  }
+
+  const bool write_eq = (my_ties > 0u) && (eq_before < rem);
+  if (my_gt == 0u && !write_eq) return;
+
+  const uint threshold = row_scratch[kTopkStateBase + 0u];
   const uint chunk = ((n + p.groups - 1u) / p.groups + 3u) & ~3u;
   const uint s0 = min(n, group * chunk);
   const uint s1 = min(n, s0 + chunk);
 
-  uint written = 0u;
-  for (uint base = s0; base < s1 && before_ties + written < rem; base += 256u) {
+  uint gt_written = 0u;
+  uint eq_written = 0u;
+  for (uint base = s0; base < s1 && (gt_written < my_gt || (write_eq && eq_before + eq_written < rem)); base += 256u) {
     const uint idx = base + tid;
-    const uint is_eq = (idx < s1 && nemo_float_to_ordered(scores[idx]) == threshold) ? 1u : 0u;
-    const uint sg_rank = simd_prefix_exclusive_sum(is_eq);
-    if (lane == 31u) sg_totals[sg] = sg_rank + is_eq;
+    const bool valid = idx < s1;
+    const uint key = valid ? nemo_float_to_ordered(row_scores[idx]) : 0u;
+    const uint is_gt = (valid && key > threshold) ? 1u : 0u;
+    const uint is_eq = (write_eq && valid && key == threshold) ? 1u : 0u;
+
+    const uint sg_gt_rank = simd_prefix_exclusive_sum(is_gt);
+    const uint sg_eq_rank = simd_prefix_exclusive_sum(is_eq);
+    if (lane == 31u) {
+      sg_gt[sg] = sg_gt_rank + is_gt;
+      sg_eq[sg] = sg_eq_rank + is_eq;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint block_prefix = 0u;
-    uint chunk_total = 0u;
-    for (uint s = 0; s < 8u; ++s) {
-      if (s < sg) block_prefix += sg_totals[s];
-      chunk_total += sg_totals[s];
+    uint gt_block_prefix = 0u;
+    uint gt_chunk_total = 0u;
+    uint eq_block_prefix = 0u;
+    uint eq_chunk_total = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+      if (s < sg) {
+        gt_block_prefix += sg_gt[s];
+        eq_block_prefix += sg_eq[s];
+      }
+      gt_chunk_total += sg_gt[s];
+      eq_chunk_total += sg_eq[s];
+    }
+
+    if (is_gt) {
+      const uint dst = gt_before + gt_written + gt_block_prefix + sg_gt_rank;
+      if (dst < p.top_k) row_topk[dst] = idx;
     }
     if (is_eq) {
-      const uint tie_pos = before_ties + written + block_prefix + sg_rank;
+      const uint tie_pos = eq_before + eq_written + eq_block_prefix + sg_eq_rank;
       if (tie_pos < rem && gt_total + tie_pos < p.top_k) {
-        topk_idx[gt_total + tie_pos] = idx;
+        row_topk[gt_total + tie_pos] = idx;
       }
     }
-    written += chunk_total;
+    gt_written += gt_chunk_total;
+    eq_written += eq_chunk_total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

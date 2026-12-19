@@ -337,6 +337,148 @@ void runBenchmark(NemoChonkModel &model, const std::string &promptsPath, uint32_
   }
 }
 
+bool runVerifyTest(NemoChonkModel &model) {
+  std::printf("\n=== VERIFY TRANSACTIONAL TEST (GDP + DSA + Argmax parity & timing) ===\n");
+  bool allOk = true;
+  const uint32_t maxBoundary = 3080;
+  std::vector<uint32_t> seedPrompt(maxBoundary, 1032u);
+  for (size_t i = 0; i < seedPrompt.size(); ++i) {
+    seedPrompt[i] = 1032u + static_cast<uint32_t>((i * 17u) % 2000u);
+  }
+
+  const std::array<uint32_t, 3> testPositions{28u, 2045u, 3072u};
+  for (uint32_t P : testPositions) {
+    model.reset();
+    model.prefill(std::span<const uint32_t>(seedPrompt).first(P));
+    std::vector<uint8_t> snapBase(model.stateSnapshotBytes());
+    model.captureState(snapBase);
+    const uint32_t anchor = model.argmaxToken();
+
+    std::vector<uint32_t> seqInput(NEMO_MAX_VERIFY_ROWS);
+    std::vector<uint32_t> scalarPreds(NEMO_MAX_VERIFY_ROWS);
+    std::vector<std::vector<uint8_t>> scalarStates(NEMO_MAX_VERIFY_ROWS, std::vector<uint8_t>(snapBase.size()));
+    std::vector<float> scalarLastLogits;
+
+    uint32_t cur = anchor;
+    for (uint32_t k = 0; k < NEMO_MAX_VERIFY_ROWS; ++k) {
+      seqInput[k] = cur;
+      model.decode(cur);
+      const uint32_t pred = model.argmaxToken();
+      scalarPreds[k] = pred;
+      model.captureState(scalarStates[k]);
+      if (k + 1 == NEMO_MAX_VERIFY_ROWS) {
+        const auto lg = model.logits();
+        scalarLastLogits.assign(lg.begin(), lg.end());
+      }
+      cur = pred;
+    }
+
+    // Check rollback commitVerify(0) preserves state byte-for-byte
+    model.restoreState(P, snapBase);
+    std::vector<uint32_t> masks(NEMO_MAX_VERIFY_ROWS, NEMO_ALLOW_ALL);
+    auto vcmd0 = model.submitVerify(seqInput, {}, masks);
+    model.finishVerify(vcmd0);
+    model.commitVerify(0);
+    std::vector<uint8_t> afterRollback(snapBase.size());
+    model.captureState(afterRollback);
+    const bool rbOk = (model.length() == P) && (afterRollback == snapBase);
+
+    // Check bit-exact N=1 and N=2 parity (both use GgufColumn tile like scalar decode),
+    // and verify slot==postCommit bit-exactness, length, and finite logits for N=4 and N=8 (GgufRegister MMA).
+    bool exactOk = true;
+    bool slotOk = true;
+    bool finiteOk = true;
+    uint32_t tokMatches = 0;
+    uint32_t tokTotal = 0;
+    float maxLogitDiff = 0.0f;
+
+    for (uint32_t N : {1u, 2u, 4u, 8u}) {
+      model.restoreState(P, snapBase);
+      std::vector<uint32_t> subIn(seqInput.begin(), seqInput.begin() + N);
+      std::vector<uint32_t> subMasks(N, NEMO_ALLOW_ALL);
+      auto vcmd = model.submitVerify(subIn, {}, subMasks);
+      model.finishVerify(vcmd);
+
+      for (uint32_t j = 0; j < N; ++j) {
+        bool nonfinite = false;
+        const uint32_t vp = model.argmaxTokenAt(j, &nonfinite);
+        if (nonfinite || vp == UINT32_MAX) {
+          std::printf("  FAIL P=%u N=%u row=%u nonfinite\n", P, N, j);
+          finiteOk = false;
+        }
+        ++tokTotal;
+        if (vp == scalarPreds[j]) {
+          ++tokMatches;
+        } else if (N <= 2u) {
+          std::printf("  FAIL P=%u N=%u row=%u verify_tok=%u scalar_tok=%u\n", P, N, j, vp, scalarPreds[j]);
+          exactOk = false;
+        }
+        if (N == NEMO_MAX_VERIFY_ROWS && j + 1 == N) {
+          const auto vlg = model.logitsAt(j);
+          for (size_t v = 0; v < vlg.size(); ++v) {
+            maxLogitDiff = std::max(maxLogitDiff, std::fabs(vlg[v] - scalarLastLogits[v]));
+          }
+        }
+      }
+
+      const uint32_t commitK = (N >= 4u) ? (N - 1u) : N;
+      std::vector<uint8_t> slotSnap(snapBase.size());
+      model.captureVerifySlot(commitK - 1u, slotSnap);
+      model.commitVerify(commitK);
+      std::vector<uint8_t> postCommit(snapBase.size());
+      model.captureState(postCommit);
+      if (model.length() != P + commitK || postCommit != slotSnap) {
+        std::printf("  FAIL P=%u N=%u k=%u verify slot mismatch after commit\n", P, N, commitK);
+        slotOk = false;
+      }
+      if (N <= 2u && postCommit != scalarStates[commitK - 1u]) {
+        std::printf("  FAIL P=%u N=%u k=%u N<=2 state mismatch vs scalar\n", P, N, commitK);
+        exactOk = false;
+      }
+      if (commitK < NEMO_MAX_VERIFY_ROWS && N <= 2u) {
+        model.decode(seqInput[commitK]);
+        const uint32_t contPred = model.argmaxToken();
+        if (contPred != scalarPreds[commitK]) {
+          std::printf("  FAIL P=%u N=%u k=%u post-commit cont=%u scalar=%u\n",
+                      P, N, commitK, contPred, scalarPreds[commitK]);
+          exactOk = false;
+        }
+      }
+    }
+
+    const bool posOk = rbOk && exactOk && slotOk && finiteOk;
+    if (!posOk) allOk = false;
+    std::printf("  P=%-4u: rollback=%s col_exact(N1..2)=%s slot_exact=%s finite=%s tok_match=%u/%u max_logit_diff=%.4f\n",
+                P, rbOk ? "PASS" : "FAIL", exactOk ? "PASS" : "FAIL", slotOk ? "PASS" : "FAIL",
+                finiteOk ? "PASS" : "FAIL", tokMatches, tokTotal, maxLogitDiff);
+  }
+
+  // Timing sweep for N=1, 2, 4, 8 at sparse P=3072
+  std::vector<uint8_t> snap3k(model.stateSnapshotBytes());
+  model.captureState(snap3k);
+  std::printf("  Verify wall-time at P=3072 (sparse top-2048):\n");
+  for (uint32_t N : {1u, 2u, 4u, 8u}) {
+    std::vector<uint32_t> tin(N, 1032u);
+    std::vector<uint32_t> masks(N, NEMO_ALLOW_ALL);
+    std::vector<double> wallMs;
+    for (int r = 0; r < 8; ++r) {
+      model.restoreState(3072u, snap3k);
+      const auto t0 = Clock::now();
+      if (N == 1u) {
+        model.decode(1032u);
+      } else {
+        auto cmd = model.submitVerify(tin, {}, masks);
+        model.finishVerify(cmd);
+        model.commitVerify(N);
+      }
+      const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      if (r >= 2) wallMs.push_back(ms);
+    }
+    std::printf("    N=%u: median=%.2f ms/cycle\n", N, medianOf(wallMs));
+  }
+  return allOk;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -354,6 +496,7 @@ int main(int argc, char **argv) {
       uint32_t repeats = 3;
       uint32_t nPredict = 128;
       bool doProfile = false;
+      bool doVerifyTest = false;
       NemoChonkOptions opts{};
 
       for (int i = 3; i < argc; ++i) {
@@ -393,6 +536,7 @@ int main(int argc, char **argv) {
         else if (arg == "--ane-min-rows" && i + 1 < argc)
           opts.aneMinRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--profile") doProfile = true;
+        else if (arg == "--verify-test") doVerifyTest = true;
         else {
           std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
           return 2;
@@ -425,6 +569,9 @@ int main(int argc, char **argv) {
       }
       if (!benchPath.empty()) {
         runBenchmark(model, benchPath, repeats, nPredict, outPath);
+      }
+      if (doVerifyTest) {
+        if (!runVerifyTest(model)) exitCode = 1;
       }
       if (doProfile) {
         std::vector<uint32_t> profPrompt;

@@ -329,19 +329,28 @@ inline bool nemo_token_allowed(uint id, uint allow_mask) {
   return false;
 }
 
-// Multi-threadgroup vectorized GPU argmax over FP32 logits [vocab] -> partial {val, idx} per TG.
-// Honors Tekken allow_mask and propagates any nonfinite allowed logit as val=INFINITY, idx=UINT_MAX.
-// Grid: (32, 1, 1), TG: (256, 1, 1). CPU reduces the 32 partials in ~20 ns.
+// Multi-threadgroup vectorized GPU argmax over FP32 logits [rows, vocab] -> partial {val, idx} per (row, TG).
+// Honors per-row Tekken allow_mask and propagates any nonfinite allowed logit as val=INFINITY, idx=UINT_MAX.
+// Grid: (groups, rows, 1), TG: (256, 1, 1). CPU reduces the partial slots per row in ~20 ns.
 kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
                             device NemoArgmaxPartial *partials [[buffer(1)]],
                             constant NemoArgmaxParams &p [[buffer(2)]],
-                            uint group [[threadgroup_position_in_grid]],
-                            uint groups [[threadgroups_per_grid]],
+                            uint2 grid_pos [[threadgroup_position_in_grid]],
+                            uint2 grid_dim [[threadgroups_per_grid]],
                             uint tid [[thread_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float sg_val[8];
   threadgroup uint sg_idx[8];
+
+  const uint group = grid_pos.x;
+  const uint groups = grid_dim.x;
+  const uint r = grid_pos.y;
+  if (r >= p.rows) return;
+
+  const uint allow_mask = p.allow_masks[r];
+  device const float *row_logits = logits + ulong(r) * p.vocab;
+  device NemoArgmaxPartial *row_partials = partials + ulong(r) * groups;
 
   const uint chunk = (p.vocab + groups - 1u) / groups;
   const uint start = group * chunk;
@@ -350,7 +359,7 @@ kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
   float best_v = -INFINITY;
   uint best_i = 0xFFFFFFFFu;
   const auto consider = [&](uint id, float v) {
-    if (!nemo_token_allowed(id, p.allow_mask)) return;
+    if (!nemo_token_allowed(id, allow_mask)) return;
     if (!isfinite(v)) {
       best_v = INFINITY;
       best_i = 0xFFFFFFFFu;
@@ -363,11 +372,11 @@ kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
   const uint start4 = (start + 3u) & ~3u;
   const uint end4 = end & ~3u;
   for (uint i = start + tid; i < min(start4, end); i += 256u) {
-    consider(i, logits[i]);
+    consider(i, row_logits[i]);
   }
   if (end4 > start4) {
-    device const float4 *logits4 = reinterpret_cast<device const float4 *>(logits);
-    if ((p.allow_mask & NEMO_ALLOW_ALL) || start4 >= 1000u) {
+    device const float4 *logits4 = reinterpret_cast<device const float4 *>(row_logits);
+    if ((allow_mask & NEMO_ALLOW_ALL) || start4 >= 1000u) {
       for (uint i4 = (start4 >> 2) + tid; i4 < (end4 >> 2); i4 += 256u) {
         const float4 v4 = logits4[i4];
         const uint base = i4 << 2;
@@ -393,7 +402,7 @@ kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
     }
   }
   for (uint i = max(end4, start) + tid; i < end; i += 256u) {
-    consider(i, logits[i]);
+    consider(i, row_logits[i]);
   }
 
   const float max_sg = simd_max(best_v);
@@ -416,8 +425,8 @@ kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
         g_i = sg_idx[s];
       }
     }
-    partials[group].val = g_v;
-    partials[group].idx = g_i;
+    row_partials[group].val = g_v;
+    row_partials[group].idx = g_i;
   }
 }
 

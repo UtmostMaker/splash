@@ -160,6 +160,16 @@ public:
                                                uint32_t argmaxAllowMask = NEMO_ALLOW_ALL);
   [[nodiscard]] NemoChonkStepStats finishChunk(NemoPendingCommand &pending);
 
+  // Transactional multi-row verification: executes tokens without mutating position_ or GDP state.
+  // Call finishVerify(), optionally captureVerifySlot(), then commitVerify(acceptedRows).
+  [[nodiscard]] NemoPendingCommand submitVerify(std::span<const uint32_t> tokens,
+                                                std::span<const uint32_t> pages,
+                                                std::span<const uint32_t> allowMasks,
+                                                metal::CommandCompletion completion = {});
+  NemoChonkStepStats finishVerify(NemoPendingCommand &pending);
+  void captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst) const;
+  void commitVerify(uint32_t acceptedRows);
+
   // Prefill a sequence of prompt tokens (chunked into <= maxChunkRows commands).
   // Computes FP32 logits for the final token of the sequence.
   NemoChonkStepStats prefill(std::span<const uint32_t> tokens);
@@ -169,10 +179,12 @@ public:
 
   // Host-readable view of the most recently computed FP32 logits [vocab].
   [[nodiscard]] std::span<const float> logits() const noexcept;
+  [[nodiscard]] std::span<const float> logitsAt(uint32_t row) const noexcept;
 
-  // Greedy argmax token id from the most recent logits (honors argmaxAllowMask passed to submitChunk).
+  // Greedy argmax token id from the most recent logits (honors allowMask passed to submit).
   // Sets *nonfinite = true and returns UINT32_MAX if any allowed logit was NaN or Inf.
   [[nodiscard]] uint32_t argmaxToken(bool *nonfinite = nullptr) const noexcept;
+  [[nodiscard]] uint32_t argmaxTokenAt(uint32_t row, bool *nonfinite = nullptr) const noexcept;
 
 private:
   struct LayerWeights final {
@@ -211,6 +223,11 @@ private:
     metal::MetalBuffer ssmState;  // FP32 [24, 64, 128]
   };
 
+  struct GdpVerifySnap final {
+    metal::MetalBuffer convSnaps; // FP32 [NEMO_MAX_VERIFY_ROWS, 3, conv_channels]
+    metal::MetalBuffer ssmSnaps;  // FP32 [NEMO_MAX_VERIFY_ROWS, 24, 64, 128]
+  };
+
   struct DsaState final {
     metal::MetalBuffer kCache;   // FP8 E4M3 [totalPositions, 256]
     metal::MetalBuffer kScales;  // UE8M0    [totalPositions, 2]
@@ -228,6 +245,9 @@ private:
   void restoreAne();
   void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
+  NemoPendingCommand submitForward(std::span<const uint32_t> tokens, bool computeLogits, uint32_t logitRows,
+                                   std::span<const uint32_t> pages, metal::CommandCompletion completion,
+                                   std::span<const uint32_t> argmaxAllowMasks, bool verifyMode);
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                const ops::Projection &proj, const metal::MetalBuffer &output,
                                uint32_t rows, ops::PreparedInput prepared = {}) const;
@@ -253,6 +273,7 @@ private:
 
   std::vector<LayerWeights> layers_;
   std::vector<GdpState> gdpStates_;
+  std::vector<GdpVerifySnap> gdpVerifySnaps_;
   std::vector<DsaState> dsaStates_;
 
   // Shared constant buffers for MoE.
@@ -307,6 +328,7 @@ private:
   std::unique_ptr<ops::AneNemoFfn> aneFfn_;
 
   uint32_t position_ = 0;
+  uint32_t pendingVerifyRows_ = 0;
   uint64_t weightBytes_ = 0;
   uint64_t stateBytes_ = 0;
   uint64_t scratchBytes_ = 0;

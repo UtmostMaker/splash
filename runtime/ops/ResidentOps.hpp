@@ -7,6 +7,7 @@
 #include "ops/MoE.hpp"
 
 #include <cstdint>
+#include <span>
 
 namespace splash::ops {
 
@@ -36,6 +37,12 @@ void addGdpDecodeFused(metal::CommandGraph &graph, const metal::MetalBuffer &qkv
                        const metal::MetalBuffer &convW, const metal::MetalBuffer &aLog, const metal::MetalBuffer &dtB,
                        const metal::MetalBuffer &normW, const metal::MetalBuffer &convState,
                        const metal::MetalBuffer &ssmState, const metal::MetalBuffer &out, const NemoGdpParams &params);
+
+void addGdpVerifyFused(metal::CommandGraph &graph, const metal::MetalBuffer &qkvg, const metal::MetalBuffer &ba,
+                       const metal::MetalBuffer &convW, const metal::MetalBuffer &aLog, const metal::MetalBuffer &dtB,
+                       const metal::MetalBuffer &normW, const metal::MetalBuffer &convStateIn,
+                       const metal::MetalBuffer &ssmStateIn, const metal::MetalBuffer &convSnaps,
+                       const metal::MetalBuffer &ssmSnaps, const metal::MetalBuffer &out, const NemoGdpParams &params);
 
 void addGdpPrefill(metal::CommandGraph &graph, const metal::MetalBuffer &qkvg, const metal::MetalBuffer &ba,
                    const metal::MetalBuffer &convW, const metal::MetalBuffer &aLog, const metal::MetalBuffer &dtB,
@@ -110,6 +117,9 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
 
 void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
                   uint32_t vocab, uint32_t allowMask, uint32_t groups);
+
+void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
+                  uint32_t vocab, std::span<const uint32_t> allowMasks, uint32_t groups);
 
 } // namespace resident
 } // namespace splash::ops

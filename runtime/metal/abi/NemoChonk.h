@@ -28,6 +28,7 @@ typedef struct {
   uint32_t idx;
 } NemoArgmaxPartial;
 
+#define NEMO_MAX_VERIFY_ROWS 8u
 #define NEMO_ALLOW_ALL 1u
 #define NEMO_ALLOW_END 2u
 #define NEMO_ALLOW_END_THINK 4u
@@ -36,7 +37,8 @@ typedef struct {
 
 typedef struct {
   uint32_t vocab;
-  uint32_t allow_mask;
+  uint32_t rows;
+  uint32_t allow_masks[NEMO_MAX_VERIFY_ROWS];
 } NemoArgmaxParams;
 
 typedef struct {
@@ -102,6 +104,9 @@ typedef struct {
   uint32_t top_k;
   uint32_t groups;
   uint32_t pass;
+  uint32_t q_rows;
+  uint32_t score_stride;
+  uint32_t scratch_stride;
 } NemoDsaTopkPassParams;
 
 typedef struct {

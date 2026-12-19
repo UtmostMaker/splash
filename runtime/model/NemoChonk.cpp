@@ -30,8 +30,8 @@ constexpr uint64_t kAlign = 256;
 constexpr uint32_t kMaxDecodeSplits = 32;
 constexpr uint32_t kDsaDecodeRowCutoff = 32;
 constexpr uint32_t kArgmaxGroups = 32;
-constexpr uint64_t kBaseBytesGpu = (50ULL << 30) + (256ULL << 20);
-constexpr uint64_t kBaseBytesAne = (53ULL << 30) + (665ULL << 20);
+constexpr uint64_t kBaseBytesGpu = (50ULL << 30) + (521ULL << 20);
+constexpr uint64_t kBaseBytesAne = (53ULL << 30) + (930ULL << 20);
 constexpr uint64_t kAutoContextReserve = 1ULL << 30;
 
 bool envDisables(const char *name) noexcept {
@@ -701,6 +701,7 @@ void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufP
   }
 
   gdpStates_.resize(nextGdp);
+  gdpVerifySnaps_.resize(nextGdp);
   dsaStates_.resize(nextDsa);
 }
 
@@ -722,11 +723,14 @@ void NemoChonkModel::allocateStateAndScratch() {
   const uint32_t qkvgStride = convChannels + config_.ssmInner;
 
   for (size_t i = 0; i < gdpStates_.size(); ++i) {
-    gdpStates_[i].convState = allocState(uint64_t{config_.ssmConvK - 1} * convChannels * sizeof(float),
-                                         "nemochonk/gdp-conv-state-" + std::to_string(i));
-    gdpStates_[i].ssmState = allocState(uint64_t{config_.ssmHeads} * config_.ssmValDim *
-                                            config_.ssmKeyDim * sizeof(float),
-                                        "nemochonk/gdp-ssm-state-" + std::to_string(i));
+    const uint64_t convBytes = uint64_t{config_.ssmConvK - 1} * convChannels * sizeof(float);
+    const uint64_t ssmBytes = uint64_t{config_.ssmHeads} * config_.ssmValDim * config_.ssmKeyDim * sizeof(float);
+    gdpStates_[i].convState = allocState(convBytes, "nemochonk/gdp-conv-state-" + std::to_string(i));
+    gdpStates_[i].ssmState = allocState(ssmBytes, "nemochonk/gdp-ssm-state-" + std::to_string(i));
+    gdpVerifySnaps_[i].convSnaps =
+        allocScratch(uint64_t{NEMO_MAX_VERIFY_ROWS} * convBytes, "nemochonk/gdp-verify-conv-" + std::to_string(i));
+    gdpVerifySnaps_[i].ssmSnaps =
+        allocScratch(uint64_t{NEMO_MAX_VERIFY_ROWS} * ssmBytes, "nemochonk/gdp-verify-ssm-" + std::to_string(i));
   }
   // Allocate KV directly on Shared Metal storage (independent of WeightImages) so
   // idle-release never invalidates cached KV pages while GDP snapshots stay live.
@@ -770,7 +774,17 @@ void NemoChonkModel::allocateStateAndScratch() {
       linSz.include(linearPrefill_.prefillSplitScratchSize(sh, maxChunk));
     }
   };
-  accountProj(lmHead_, false);
+  const ops::ProjectionShape lmSh = lmHead_.shape();
+  maxStoreRows = std::max(maxStoreRows, linearDecode_.storageRows(1, lmSh));
+  linSz.include(linearDecode_.scratchSize(lmSh, 1));
+  uint32_t lmRows = linearDecode_.storageRows(1, lmSh);
+  for (uint32_t r = 2; r <= NEMO_MAX_VERIFY_ROWS; ++r) {
+    const uint32_t sr = linearPrefill_.storageRows(r, lmSh);
+    maxStoreRows = std::max(maxStoreRows, sr);
+    lmRows = std::max(lmRows, sr);
+    linSz.include(linearPrefill_.scratchSize(lmSh, r));
+    linSz.include(linearPrefill_.prefillSplitScratchSize(lmSh, r));
+  }
   for (const LayerWeights &l : layers_) {
     if (!l.isDsa) {
       accountProj(l.qkvg, true);
@@ -793,7 +807,6 @@ void NemoChonkModel::allocateStateAndScratch() {
       accountProj(l.sharedDown, true);
     }
   }
-  const uint32_t lmRows = linearDecode_.storageRows(1, lmHead_.shape());
 
   tokensBuf_ = allocScratch(uint64_t{maxChunk} * sizeof(uint32_t), "nemochonk/tokens");
   pageTableBuf_ = allocScratch(uint64_t{totalPages_} * sizeof(uint32_t), "nemochonk/page-table");
@@ -804,7 +817,8 @@ void NemoChonkModel::allocateStateAndScratch() {
   routedOut_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/routed-out");
   lastNormOut_ = allocScratch(uint64_t{std::max(lmRows, 8u)} * config_.hidden * sizeof(uint16_t), "nemochonk/last-norm");
   logitsF32_ = allocScratch(uint64_t{lmRows} * config_.vocab * sizeof(float), "nemochonk/logits-f32");
-  argmaxBuf_ = allocScratch(uint64_t{kArgmaxGroups} * sizeof(NemoArgmaxPartial), "nemochonk/argmax");
+  argmaxBuf_ = allocScratch(uint64_t{NEMO_MAX_VERIFY_ROWS} * kArgmaxGroups * sizeof(NemoArgmaxPartial),
+                            "nemochonk/argmax");
 
   // GDP scratch.
   qkvg_ = allocScratch(uint64_t{maxStoreRows} * qkvgStride * sizeof(uint16_t), "nemochonk/gdp-qkvg");
@@ -824,7 +838,7 @@ void NemoChonkModel::allocateStateAndScratch() {
   dsaIw_ = allocScratch(uint64_t{maxChunk} * 8 * sizeof(float), "nemochonk/dsa-iw");
   dsaScores_ = allocScratch(uint64_t{std::min(maxChunk, kScoreRows)} * totalPositions_ * sizeof(float),
                             "nemochonk/dsa-scores");
-  dsaTopkScratch_ = allocScratch(uint64_t{2120} * sizeof(uint32_t), "nemochonk/dsa-topk-scratch");
+  dsaTopkScratch_ = allocScratch(uint64_t{NEMO_MAX_VERIFY_ROWS} * 2180u * sizeof(uint32_t), "nemochonk/dsa-topk-scratch");
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   dsaTopk_ = allocScratch(uint64_t{maxChunk} * config_.idxTopK * sizeof(uint32_t), "nemochonk/dsa-topk");
   const uint64_t maxDecodePartialSlots = uint64_t{kDsaDecodeRowCutoff} * kMaxDecodeSplits * config_.attnHeads;
@@ -977,6 +991,7 @@ void NemoChonkModel::reset() {
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   position_ = 0;
+  pendingVerifyRows_ = 0;
 }
 
 uint64_t NemoChonkModel::stateSnapshotBytes() const noexcept {
@@ -1022,6 +1037,7 @@ void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> sr
   }
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   position_ = boundary;
+  pendingVerifyRows_ = 0;
 }
 
 void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {
@@ -1076,6 +1092,25 @@ ops::PreparedInput NemoChonkModel::addLinear(metal::CommandGraph &graph, const m
 NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
                                                std::span<const uint32_t> pages,
                                                metal::CommandCompletion completion, uint32_t argmaxAllowMask) {
+  const std::array<uint32_t, 1> mask{argmaxAllowMask};
+  return submitForward(tokens, computeLogits, computeLogits ? 1u : 0u, pages, std::move(completion), mask, false);
+}
+
+NemoPendingCommand NemoChonkModel::submitVerify(std::span<const uint32_t> tokens,
+                                                std::span<const uint32_t> pages,
+                                                std::span<const uint32_t> allowMasks,
+                                                metal::CommandCompletion completion) {
+  if (tokens.empty() || tokens.size() > NEMO_MAX_VERIFY_ROWS || allowMasks.size() != tokens.size()) {
+    throw std::invalid_argument("invalid NemoChonk verify batch");
+  }
+  return submitForward(tokens, true, static_cast<uint32_t>(tokens.size()), pages, std::move(completion), allowMasks,
+                       true);
+}
+
+NemoPendingCommand NemoChonkModel::submitForward(std::span<const uint32_t> tokens, bool computeLogits,
+                                                 uint32_t logitRows, std::span<const uint32_t> pages,
+                                                 metal::CommandCompletion completion,
+                                                 std::span<const uint32_t> argmaxAllowMasks, bool verifyMode) {
   if (weightMemory_->released())
     throw std::logic_error("NemoChonk command submitted while weights are released");
   const uint32_t rows = static_cast<uint32_t>(tokens.size());
@@ -1096,10 +1131,11 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
     std::memcpy(pageTableBuf_.contents(), pages.data(), pages.size_bytes());
   }
 
+  pendingVerifyRows_ = 0;
   std::memcpy(tokensBuf_.contents(), tokens.data(), uint64_t{rows} * sizeof(uint32_t));
 
-  const bool useAneMixer = aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
-  const bool useAneFfn = aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
+  const bool useAneMixer = !verifyMode && aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
+  const bool useAneFfn = !verifyMode && aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
   metal::CommandGraph graph((useAneMixer || useAneFfn) ? 2048 : 1024);
   const uint32_t H = config_.hidden;
   const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
@@ -1150,7 +1186,11 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
 
         const NemoGdpParams gp{rows, config_.ssmHeads, config_.ssmKeyDim, config_.ssmValDim,
                                config_.householder, config_.ssmConvK, convChannels, qkvgStride, 128, config_.rmsEps};
-        if (rows == 1) {
+        if (verifyMode) {
+          const GdpVerifySnap &vs = gdpVerifySnaps_[l.gdpIndex];
+          ops::resident::addGdpVerifyFused(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
+                                            st.ssmState, vs.convSnaps, vs.ssmSnaps, gdpGated_, gp);
+        } else if (rows == 1) {
           ops::resident::addGdpDecodeFused(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
                                            st.ssmState, gdpGated_, gp);
         } else {
@@ -1326,23 +1366,29 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
                                            nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm, shortcutOut_,
                                            NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, hasAdd});
       } else if (computeLogits) {
-        // Final layer (il == 39): only row (rows - 1) needs the head readout!
-        const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
-        const uint64_t lastUpdOff = uint64_t{rows - 1} * H * sizeof(uint16_t);
-        const metal::MetalBuffer lastStream = backend_.view(streams_, lastOff, uint64_t{3} * H * sizeof(float));
-        const metal::MetalBuffer lastUpd = backend_.view(subUpdate_, lastUpdOff, uint64_t{H} * sizeof(uint16_t));
-        const metal::MetalBuffer lastAdd =
-            hasAdd ? backend_.view(routedOut_, lastUpdOff, uint64_t{H} * sizeof(uint16_t)) : lastUpd;
-        ops::resident::addWideWriteReadRms(graph, lastStream, lastUpd, lastAdd, l.hcFfnMix, l.hcFfnWrite, hcHeadRead_,
-                                           outputNorm_, lastNormOut_, hcHeadRead_, outputNorm_, lastNormOut_,
-                                           NemoWideReadParams{1, H, config_.rmsEps, 0u, hasAdd});
+        if (logitRows == rows && rows > 1) {
+          ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix,
+                                             l.hcFfnWrite, hcHeadRead_, outputNorm_, lastNormOut_, hcHeadRead_,
+                                             outputNorm_, lastNormOut_,
+                                             NemoWideReadParams{rows, H, config_.rmsEps, 0u, hasAdd});
+        } else {
+          const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
+          const uint64_t lastUpdOff = uint64_t{rows - 1} * H * sizeof(uint16_t);
+          const metal::MetalBuffer lastStream = backend_.view(streams_, lastOff, uint64_t{3} * H * sizeof(float));
+          const metal::MetalBuffer lastUpd = backend_.view(subUpdate_, lastUpdOff, uint64_t{H} * sizeof(uint16_t));
+          const metal::MetalBuffer lastAdd =
+              hasAdd ? backend_.view(routedOut_, lastUpdOff, uint64_t{H} * sizeof(uint16_t)) : lastUpd;
+          ops::resident::addWideWriteReadRms(graph, lastStream, lastUpd, lastAdd, l.hcFfnMix, l.hcFfnWrite, hcHeadRead_,
+                                             outputNorm_, lastNormOut_, hcHeadRead_, outputNorm_, lastNormOut_,
+                                             NemoWideReadParams{1, H, config_.rmsEps, 0u, hasAdd});
+        }
       }
     }
 
-    // 3. LM head + GPU argmax (only on the final token of this call).
+    // 3. LM head + GPU argmax (final row for normal chunk, or all rows for verify).
     if (computeLogits) {
-      addLinear(graph, lastNormOut_, lmHead_, logitsF32_, 1);
-      ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, argmaxAllowMask, kArgmaxGroups);
+      addLinear(graph, lastNormOut_, lmHead_, logitsF32_, logitRows);
+      ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, argmaxAllowMasks, kArgmaxGroups);
     }
   } catch (const std::exception &e) {
     if (useAneMixer) aneMixer_->cancelPending(e.what());
@@ -1378,6 +1424,48 @@ NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
   return {t.gpuSeconds, t.wallSeconds};
 }
 
+NemoChonkStepStats NemoChonkModel::finishVerify(NemoPendingCommand &pending) {
+  const metal::CommandTiming t = pending.ticket.wait();
+  pendingVerifyRows_ = pending.rows;
+  return {t.gpuSeconds, t.wallSeconds};
+}
+
+void NemoChonkModel::captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst) const {
+  if (rowIndex >= pendingVerifyRows_ || dst.size() != stateSnapshotBytes()) {
+    throw std::invalid_argument("invalid NemoChonk verify capture slot");
+  }
+  size_t off = 0;
+  for (size_t i = 0; i < gdpStates_.size(); ++i) {
+    const size_t convBytes = gdpStates_[i].convState.sizeBytes();
+    const auto *convBase = static_cast<const uint8_t *>(gdpVerifySnaps_[i].convSnaps.contents());
+    std::memcpy(dst.data() + off, convBase + size_t{rowIndex} * convBytes, convBytes);
+    off += convBytes;
+    const size_t ssmBytes = gdpStates_[i].ssmState.sizeBytes();
+    const auto *ssmBase = static_cast<const uint8_t *>(gdpVerifySnaps_[i].ssmSnaps.contents());
+    std::memcpy(dst.data() + off, ssmBase + size_t{rowIndex} * ssmBytes, ssmBytes);
+    off += ssmBytes;
+  }
+}
+
+void NemoChonkModel::commitVerify(uint32_t acceptedRows) {
+  if (acceptedRows > pendingVerifyRows_) {
+    throw std::invalid_argument("invalid NemoChonk verify commit count");
+  }
+  if (acceptedRows > 0) {
+    const size_t slot = size_t{acceptedRows - 1};
+    for (size_t i = 0; i < gdpStates_.size(); ++i) {
+      const size_t convBytes = gdpStates_[i].convState.sizeBytes();
+      const auto *convBase = static_cast<const uint8_t *>(gdpVerifySnaps_[i].convSnaps.contents());
+      std::memcpy(gdpStates_[i].convState.contents(), convBase + slot * convBytes, convBytes);
+      const size_t ssmBytes = gdpStates_[i].ssmState.sizeBytes();
+      const auto *ssmBase = static_cast<const uint8_t *>(gdpVerifySnaps_[i].ssmSnaps.contents());
+      std::memcpy(gdpStates_[i].ssmState.contents(), ssmBase + slot * ssmBytes, ssmBytes);
+    }
+    position_ += acceptedRows;
+  }
+  pendingVerifyRows_ = 0;
+}
+
 NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bool computeLogits) {
   NemoPendingCommand cmd = submitChunk(tokens, computeLogits, {}, {});
   return finishChunk(cmd);
@@ -1403,11 +1491,19 @@ NemoChonkStepStats NemoChonkModel::decode(uint32_t token) {
 }
 
 std::span<const float> NemoChonkModel::logits() const noexcept {
-  return {static_cast<const float *>(logitsF32_.contents()), config_.vocab};
+  return logitsAt(0);
+}
+
+std::span<const float> NemoChonkModel::logitsAt(uint32_t row) const noexcept {
+  return {static_cast<const float *>(logitsF32_.contents()) + size_t{row} * config_.vocab, config_.vocab};
 }
 
 uint32_t NemoChonkModel::argmaxToken(bool *nonfinite) const noexcept {
-  const auto *parts = static_cast<const NemoArgmaxPartial *>(argmaxBuf_.contents());
+  return argmaxTokenAt(0, nonfinite);
+}
+
+uint32_t NemoChonkModel::argmaxTokenAt(uint32_t row, bool *nonfinite) const noexcept {
+  const auto *parts = static_cast<const NemoArgmaxPartial *>(argmaxBuf_.contents()) + size_t{row} * kArgmaxGroups;
   float bestV = -std::numeric_limits<float>::infinity();
   uint32_t bestI = UINT32_MAX;
   bool bad = false;

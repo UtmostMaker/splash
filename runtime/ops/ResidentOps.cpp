@@ -44,6 +44,16 @@ void addGdpDecodeFused(metal::CommandGraph &graph, const metal::MetalBuffer &qkv
             {params.heads, 1, 1}, {32, 8, 1});
 }
 
+void addGdpVerifyFused(metal::CommandGraph &graph, const metal::MetalBuffer &qkvg, const metal::MetalBuffer &ba,
+                       const metal::MetalBuffer &convW, const metal::MetalBuffer &aLog, const metal::MetalBuffer &dtB,
+                       const metal::MetalBuffer &normW, const metal::MetalBuffer &convStateIn,
+                       const metal::MetalBuffer &ssmStateIn, const metal::MetalBuffer &convSnaps,
+                       const metal::MetalBuffer &ssmSnaps, const metal::MetalBuffer &out, const NemoGdpParams &params) {
+  graph.add("nemo_gdp_verify_fused",
+            {qkvg, ba, convW, aLog, dtB, normW, convStateIn, ssmStateIn, convSnaps, ssmSnaps, out}, params,
+            {params.heads, 1, 1}, {32, 8, 1});
+}
+
 void addGdpPrefill(metal::CommandGraph &graph, const metal::MetalBuffer &qkvg, const metal::MetalBuffer &ba,
                    const metal::MetalBuffer &convW, const metal::MetalBuffer &aLog, const metal::MetalBuffer &dtB,
                    const metal::MetalBuffer &normW, const metal::MetalBuffer &convState,
@@ -77,20 +87,24 @@ void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, cons
 }
 
 namespace {
+constexpr uint32_t kTopkScratchWords = 2180u;
+
 void addDsaIndexerTopkDispatches(metal::CommandGraph &graph, const metal::MetalBuffer &scores,
                                  const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
                                  const NemoDsaIndexerParams &params) {
-  if (params.q_rows == 1u) {
-    const uint32_t n = params.first_pos + 1u;
-    const uint32_t groups = std::clamp((n + 1023u) / 1024u, 1u, 64u);
+  if (params.q_rows <= NEMO_MAX_VERIFY_ROWS) {
+    const uint32_t maxN = params.first_pos + params.q_rows;
+    const uint32_t groups = std::clamp((maxN + 1023u) / 1024u, 1u, 64u);
     for (uint32_t pass = 0; pass < 3u; ++pass) {
-      const NemoDsaTopkPassParams tp{params.first_pos, params.top_k, groups, pass};
-      graph.add("nemo_dsa_topk_decode_hist", {scores, topkScratch}, tp, {groups, 1, 1}, {256, 1, 1});
-      graph.add("nemo_dsa_topk_decode_step", {topkScratch}, tp, {1, 1, 1}, {256, 1, 1});
+      const NemoDsaTopkPassParams tp{params.first_pos, params.top_k, groups, pass,
+                                     params.q_rows, params.score_stride, kTopkScratchWords};
+      graph.add("nemo_dsa_topk_decode_hist", {scores, topkScratch}, tp, {groups, params.q_rows, 1}, {256, 1, 1});
+      graph.add("nemo_dsa_topk_decode_step", {topkScratch}, tp, {1, params.q_rows, 1}, {256, 1, 1});
     }
-    const NemoDsaTopkPassParams gp{params.first_pos, params.top_k, groups, 0u};
-    graph.add("nemo_dsa_topk_decode_gather_gt", {scores, topkScratch, topk}, gp, {groups, 1, 1}, {256, 1, 1});
-    graph.add("nemo_dsa_topk_decode_gather_eq", {scores, topkScratch, topk}, gp, {groups, 1, 1}, {256, 1, 1});
+    const NemoDsaTopkPassParams gp{params.first_pos, params.top_k, groups, 0u,
+                                   params.q_rows, params.score_stride, kTopkScratchWords};
+    graph.add("nemo_dsa_topk_decode_count", {scores, topkScratch}, gp, {groups, params.q_rows, 1}, {256, 1, 1});
+    graph.add("nemo_dsa_topk_decode_scatter", {scores, topkScratch, topk}, gp, {groups, params.q_rows, 1}, {256, 1, 1});
   } else {
     graph.add("nemo_dsa_indexer_topk", {scores, topk}, params, {params.q_rows, 1, 1}, {256, 1, 1});
   }
@@ -102,7 +116,7 @@ void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq
                         const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,
                         const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
                         const NemoDsaIndexerParams &params) {
-  if (params.q_rows >= 8u) {
+  if (params.q_rows > NEMO_MAX_VERIFY_ROWS) {
     graph.add("nemo_dsa_indexer_scores_prefill", {iq, ikCache, ikScales, iw, scores, pageTable}, params,
               {(params.kv_len + 31u) / 32u, (params.q_rows + 15u) / 16u, 1}, {32, 4, 1});
   } else {
@@ -117,7 +131,7 @@ void addDsaIndexerChunkBf16(metal::CommandGraph &graph, const metal::MetalBuffer
                             const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,
                             const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
                             const NemoDsaIndexerParams &params) {
-  if (params.q_rows >= 8u) {
+  if (params.q_rows > NEMO_MAX_VERIFY_ROWS) {
     graph.add("nemo_dsa_indexer_scores_prefill_bf16", {iq, ikCache, iw, scores, pageTable}, params,
               {(params.kv_len + 31u) / 32u, (params.q_rows + 15u) / 16u, 1}, {32, 4, 1});
   } else {
@@ -234,8 +248,21 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
 }
 
 void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
+                  uint32_t vocab, std::span<const uint32_t> allowMasks, uint32_t groups) {
+  if (allowMasks.empty() || allowMasks.size() > NEMO_MAX_VERIFY_ROWS) {
+    throw std::invalid_argument("invalid argmax row count");
+  }
+  NemoArgmaxParams params{};
+  params.vocab = vocab;
+  params.rows = static_cast<uint32_t>(allowMasks.size());
+  std::copy(allowMasks.begin(), allowMasks.end(), params.allow_masks);
+  graph.add("nemo_argmax_f32", {logits, partials}, params, {groups, params.rows, 1}, {256, 1, 1});
+}
+
+void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
                   uint32_t vocab, uint32_t allowMask, uint32_t groups) {
-  graph.add("nemo_argmax_f32", {logits, partials}, NemoArgmaxParams{vocab, allowMask}, {groups, 1, 1}, {256, 1, 1});
+  const std::array<uint32_t, 1> masks{allowMask};
+  addArgmaxF32(graph, logits, partials, vocab, masks, groups);
 }
 
 } // namespace splash::ops::resident

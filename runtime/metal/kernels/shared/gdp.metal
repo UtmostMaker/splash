@@ -303,6 +303,139 @@ kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
   }
 }
 
+// Transactional multi-row verification GDP (2..NEMO_MAX_VERIFY_ROWS rows):
+// reads initial conv_state_in / ssm_state_in without mutating them, and writes
+// per-row state snapshots into conv_snaps[t] / ssm_snaps[t] in exact FP32 parity
+// with sequential nemo_gdp_decode_fused calls.
+// Grid: (heads=24, 1, 1), TG: (32, 8, 1) = 256 threads.
+kernel void nemo_gdp_verify_fused(device const bfloat *qkvg [[buffer(0)]],
+                                  device const bfloat *ba [[buffer(1)]],
+                                  device const float *conv_w [[buffer(2)]],
+                                  device const float *ssm_a [[buffer(3)]],
+                                  device const float *dt_bias [[buffer(4)]],
+                                  device const float *ssm_norm [[buffer(5)]],
+                                  device const float *conv_state_in [[buffer(6)]],
+                                  device const float *ssm_state_in [[buffer(7)]],
+                                  device float *conv_snaps [[buffer(8)]],
+                                  device float *ssm_snaps [[buffer(9)]],
+                                  device bfloat *dst_bf16 [[buffer(10)]],
+                                  constant NemoGdpParams &p [[buffer(11)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float4 tg_q[32];
+  threadgroup float4 tg_k[3][32];
+  threadgroup float tg_v[3][64];
+  threadgroup float tg_beta[3];
+  threadgroup float tg_decay[1];
+  threadgroup float tg_gated[64];
+  threadgroup float red[2];
+
+  const uint h = group;
+  if (h >= p.heads || p.tokens == 0u) return;
+  const uint tid = sg * 32 + lane;
+  const uint C = p.conv_channels;
+  const uint q_dim = p.heads * p.key_dim;
+  const uint v_base = q_dim + p.householder * q_dim;
+  const ulong conv_slot_elems = ulong(3u) * C;
+  const ulong head_state_off = ulong(h) * p.val_dim * p.key_dim;
+  const ulong ssm_slot_elems = ulong(p.heads) * p.val_dim * p.key_dim;
+
+  float4 ls[8];
+  for (uint iter = 0; iter < 8; ++iter) {
+    const uint dv = iter * 8 + sg;
+    const ulong st_off = head_state_off + ulong(dv) * p.key_dim + lane * 4;
+    ls[iter] = *reinterpret_cast<device const float4 *>(ssm_state_in + st_off);
+  }
+
+  for (uint t = 0; t < p.tokens; ++t) {
+    device const float *conv_prev = (t == 0u) ? conv_state_in : (conv_snaps + ulong(t - 1u) * conv_slot_elems);
+    device float *conv_next = conv_snaps + ulong(t) * conv_slot_elems;
+    device const bfloat *row_qkvg = qkvg + ulong(t) * p.qkvg_stride;
+    device const bfloat *row_ba = ba + ulong(t) * p.ba_stride;
+    device bfloat *row_dst = dst_bf16 + ulong(t) * (p.heads * p.val_dim);
+
+    const auto conv_ch = [&](uint c) -> float {
+      const float s0 = conv_prev[c];
+      const float s1 = conv_prev[C + c];
+      const float s2 = conv_prev[2 * C + c];
+      const float x = float(row_qkvg[c]);
+      const float4 w = *reinterpret_cast<device const float4 *>(conv_w + ulong(c) * 4);
+      const float sum = s0 * w.x + s1 * w.y + s2 * w.z + x * w.w;
+      conv_next[c] = s1;
+      conv_next[C + c] = s2;
+      conv_next[2 * C + c] = x;
+      return sum / (1.0f + exp(-sum));
+    };
+
+    if (sg < 4) {
+      const uint base_c = (sg == 0) ? (h * p.key_dim) : (q_dim + ((sg - 1) * p.heads + h) * p.key_dim);
+      const uint c0 = base_c + lane * 4;
+      const float4 cv = float4(conv_ch(c0 + 0), conv_ch(c0 + 1), conv_ch(c0 + 2), conv_ch(c0 + 3));
+      const float sq = simd_sum(dot(cv, cv));
+      const float extra = (sg == 0) ? rsqrt(float(p.key_dim)) : 1.0f;
+      const float4 norm_v = cv * (rsqrt(sq + 1e-6f) * extra);
+      if (sg == 0) tg_q[lane] = norm_v;
+      else tg_k[sg - 1][lane] = norm_v;
+    } else {
+      const uint v_tid = (sg - 4) * 32 + lane;
+      for (uint idx = v_tid; idx < 192; idx += 128) {
+        const uint r = idx / 64;
+        const uint d = idx % 64;
+        tg_v[r][d] = conv_ch(v_base + (r * p.heads + h) * p.val_dim + d);
+      }
+    }
+    if (tid == 0) {
+      for (uint r = 0; r < 3; ++r) {
+        const float b_raw = float(row_ba[r * p.heads + h]);
+        tg_beta[r] = 1.0f / (1.0f + exp(-b_raw));
+      }
+      const float a_raw = float(row_ba[3 * p.heads + h]) + dt_bias[h];
+      const float sp = a_raw > 20.0f ? a_raw : log(1.0f + exp(a_raw));
+      tg_decay[0] = exp(ssm_a[h] * sp);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float g_exp = tg_decay[0];
+    const float b0 = tg_beta[0], b1 = tg_beta[1], b2 = tg_beta[2];
+    const float4 k0 = tg_k[0][lane], k1 = tg_k[1][lane], k2 = tg_k[2][lane];
+    const float4 qv = tg_q[lane];
+    device float *ssm_snap = ssm_snaps + ulong(t) * ssm_slot_elems;
+
+    for (uint iter = 0; iter < 8; ++iter) {
+      const uint dv = iter * 8 + sg;
+      const ulong st_off = head_state_off + ulong(dv) * p.key_dim + lane * 4;
+      float4 s = ls[iter];
+      s *= g_exp;
+      s += ((tg_v[0][dv] - simd_sum(dot(s, k0))) * b0) * k0;
+      s += ((tg_v[1][dv] - simd_sum(dot(s, k1))) * b1) * k1;
+      s += ((tg_v[2][dv] - simd_sum(dot(s, k2))) * b2) * k2;
+      ls[iter] = s;
+      *reinterpret_cast<device float4 *>(ssm_snap + st_off) = s;
+
+      const float o = simd_sum(dot(s, qv));
+      if (lane == 0) {
+        const float g = float(row_qkvg[C + h * p.val_dim + dv]);
+        tg_gated[dv] = o * (g / (1.0f + exp(-g)));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 64) {
+      const float gv = tg_gated[tid];
+      const float sq = simd_sum(gv * gv);
+      if (lane == 0) red[sg] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64) {
+      const float inv = rsqrt((red[0] + red[1]) / float(p.val_dim) + p.rms_eps);
+      const uint ch = h * p.val_dim + tid;
+      row_dst[ch] = bfloat(tg_gated[tid] * inv * ssm_norm[ch]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // Mamba2 output gating BEFORE per-head RMSNorm (head_dim=64, eps=1e-5) * ssm_norm -> BF16.
 // Grid: (heads=24, tokens=T, 1), TG: (64, 1, 1).
 kernel void nemo_gdp_gate_norm(device const float *out_f32 [[buffer(0)]],
