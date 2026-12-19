@@ -453,11 +453,11 @@ bool runVerifyTest(NemoChonkModel &model) {
                 finiteOk ? "PASS" : "FAIL", tokMatches, tokTotal, maxLogitDiff);
   }
 
-  // Timing sweep for N=1, 2, 4, 8 at sparse P=3072
+  // Timing sweep for N=1, 2, 3, 4, 8 at sparse P=3072
   std::vector<uint8_t> snap3k(model.stateSnapshotBytes());
   model.captureState(snap3k);
   std::printf("  Verify wall-time at P=3072 (sparse top-2048):\n");
-  for (uint32_t N : {1u, 2u, 4u, 8u}) {
+  for (uint32_t N : {1u, 2u, 3u, 4u, 8u}) {
     std::vector<uint32_t> tin(N, 1032u);
     std::vector<uint32_t> masks(N, NEMO_ALLOW_ALL);
     std::vector<double> wallMs;

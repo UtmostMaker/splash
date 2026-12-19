@@ -906,7 +906,7 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
     const uint tile_len = min(32u, total_keys - tile_start);
     if (tid < 32) {
       if (tid < tile_len) {
-        const uint log_pos = sparse ? row_topk[tile_start + tid] : (tile_start + tid);
+        const uint log_pos = sparse ? row_topk[tile_start + tid] : (p.min_pos + tile_start + tid);
         tile_idx[tid] = uint(dsa_phys_pos(page_table, log_pos));
       } else {
         tile_idx[tid] = 0u;
@@ -1486,7 +1486,7 @@ kernel void nemo_dsa_mqa_prefill_bf16(device const bfloat *qkv [[buffer(0)]],
     const uint tile_len = min(32u, total_keys - tile_start);
     if (tid < 32) {
       if (tid < tile_len) {
-        const uint log_pos = sparse ? row_topk[tile_start + tid] : (tile_start + tid);
+        const uint log_pos = sparse ? row_topk[tile_start + tid] : (p.min_pos + tile_start + tid);
         tile_idx[tid] = uint(dsa_phys_pos(page_table, log_pos));
       } else {
         tile_idx[tid] = 0u;

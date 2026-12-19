@@ -252,7 +252,7 @@ namespace {
 bool isCompanionGguf(const std::filesystem::path &p) {
   std::string name = p.filename().string();
   for (char &c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return name.rfind("mtp-", 0) == 0 || name.rfind("mmproj", 0) == 0;
+  return name.rfind("mtp-", 0) == 0 || name == "mtp.gguf" || name.rfind("mmproj", 0) == 0;
 }
 
 std::string shardStemPrefix(const std::filesystem::path &p) {
@@ -1694,9 +1694,12 @@ NemoPendingCommand NemoChonkModel::submitForward(std::span<const uint32_t> token
 NemoPendingCommand NemoChonkModel::submitVerifyMtp(uint32_t anchorToken, uint32_t draftDepth,
                                                    std::span<const uint32_t> pages, uint32_t allowMask,
                                                    metal::CommandCompletion completion) {
+  if (weightMemory_->released())
+    throw std::logic_error("NemoChonk command submitted while weights are released");
   if (!hasMtp_ || position_ == 0u) throw std::logic_error("MTP verify unavailable at current state");
   if (draftDepth == 0u || draftDepth > 3u) throw std::invalid_argument("invalid MTP draft depth");
   const uint32_t totalRows = 1u + draftDepth;
+  if (totalRows > options_.maxChunkRows) throw std::invalid_argument("invalid NemoChonk chunk rows");
   if (position_ + totalRows > options_.maxSeqLen) throw std::runtime_error("NemoChonk sequence exceeds maxSeqLen");
   if (anchorToken >= config_.vocab) throw std::invalid_argument("NemoChonk anchor token id outside vocabulary");
   if (!pages.empty()) {

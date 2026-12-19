@@ -164,24 +164,42 @@ struct ResidentDecoder::Sequence final {
   std::optional<uint32_t> pendingToken;
   bool gpuArgmaxValid = false;
   double mtpAcceptEma = 0.55;
+  double mtpMsPerTok[3] = {25.0, 19.5, 21.0};
   uint32_t mtpProbeCounter = 0;
+  uint32_t mtpProbeD2Counter = 0;
+  bool mtpMeasuredD2 = false;
 
   uint32_t chooseMtpDepth(uint32_t maxFit) noexcept {
     if (maxFit == 0u) return 0u;
-    if (mtpAcceptEma < 0.30) {
+    if (mtpAcceptEma < 0.28) {
       if (++mtpProbeCounter < 16u) return 0u;
       mtpProbeCounter = 0u;
       return 1u;
     }
-    const uint32_t target = (mtpAcceptEma >= 0.70) ? 2u : 1u;
-    return std::min(target, maxFit);
+    if (maxFit < 2u) return 1u;
+    if (mtpAcceptEma >= 0.65 && (!mtpMeasuredD2 || ++mtpProbeD2Counter >= 24u)) {
+      mtpProbeD2Counter = 0u;
+      return 2u;
+    }
+    if (mtpMeasuredD2 && mtpAcceptEma >= 0.60 && mtpMsPerTok[2] < mtpMsPerTok[1] * 0.98) {
+      return 2u;
+    }
+    return 1u;
   }
 
-  void recordMtpOutcome(uint32_t drafted, uint32_t acceptedDraft) noexcept {
+  void recordMtpOutcome(uint32_t drafted, uint32_t acceptedDraft, double elapsedMs) noexcept {
     if (drafted == 0u) return;
     const double rate = static_cast<double>(acceptedDraft) / static_cast<double>(drafted);
     mtpAcceptEma = 0.8 * mtpAcceptEma + 0.2 * rate;
-    if (mtpAcceptEma >= 0.30) mtpProbeCounter = 0u;
+    if (mtpAcceptEma >= 0.28) mtpProbeCounter = 0u;
+    const double msPerTok = elapsedMs / static_cast<double>(1u + acceptedDraft);
+    const uint32_t idx = std::min<uint32_t>(drafted, 2u);
+    if (drafted == 2u && !mtpMeasuredD2) {
+      mtpMsPerTok[2] = msPerTok;
+      mtpMeasuredD2 = true;
+    } else {
+      mtpMsPerTok[idx] = 0.75 * mtpMsPerTok[idx] + 0.25 * msPerTok;
+    }
   }
 
   bool budgetNear(uint32_t lookahead = 0) const noexcept {
@@ -387,7 +405,12 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.gpuArgmaxValid = false;
   sequence.pendingToken.reset();
   sequence.mtpAcceptEma = 0.55;
+  sequence.mtpMsPerTok[0] = 25.0;
+  sequence.mtpMsPerTok[1] = 19.5;
+  sequence.mtpMsPerTok[2] = 21.0;
   sequence.mtpProbeCounter = 0;
+  sequence.mtpProbeD2Counter = 0;
+  sequence.mtpMeasuredD2 = false;
   if (request.prompt.size() > sequence.lookup.tokens().size()) {
     sequence.lookup.append(request.prompt.subspan(sequence.lookup.tokens().size()));
   }
@@ -560,9 +583,12 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
       }
 
+      if (props.size() < 2u) {
+        props.clear();
+      }
       const uint32_t maxMtpFit = std::min({3u, remGenAfterAnchor - 1u, availAfterAnchor});
       const uint32_t mtpDepth =
-          (props.size() < 2u && canSpeculate && model_.hasMtp() && curPos >= 1u) ? s.chooseMtpDepth(maxMtpFit) : 0u;
+          (props.empty() && canSpeculate && model_.hasMtp() && curPos >= 1u) ? s.chooseMtpDepth(maxMtpFit) : 0u;
 
       if (props.size() >= 2u || mtpDepth >= 1u) {
         const uint32_t totalRows = mtpDepth > 0u ? (1u + mtpDepth) : static_cast<uint32_t>(1u + props.size());
@@ -576,6 +602,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
         s.gpuArgmaxValid = true;
         step->verifyPending = true;
+        const auto stepStart = AwakeClock::now();
         if (mtpDepth > 0u) {
           step->pending = model_.submitVerifyMtp(*token, mtpDepth, item.pageTable, s.allowMask(), std::move(completion));
         } else {
@@ -586,9 +613,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           std::vector<uint32_t> allowMasks(totalRows, s.allowMask());
           step->pending = model_.submitVerify(verifyTokens, item.pageTable, allowMasks, std::move(completion));
         }
-        step->finish = [this, &s, curPos, props = std::move(props), mtpDepth, capSlots = std::move(capSlots),
-                        pickToken](ModelStepResult &r) mutable {
+        step->finish = [this, &s, curPos, props = std::move(props), mtpDepth, stepStart,
+                        capSlots = std::move(capSlots), pickToken](ModelStepResult &r) mutable {
           if (mtpDepth > 0u) {
+            props.clear();
             props.reserve(mtpDepth);
             for (uint32_t j = 0; j < mtpDepth; ++j) {
               props.push_back(model_.draftedToken(j));
@@ -633,7 +661,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             }
           }
           if (mtpDepth > 0u) {
-            s.recordMtpOutcome(mtpDepth, r.acceptedDraftTokens);
+            s.recordMtpOutcome(mtpDepth, r.acceptedDraftTokens, millisecondsSince(stepStart));
           }
           for (auto &[boundary, slot] : capSlots) {
             if (boundary > curPos && boundary <= curPos + accepted) {
