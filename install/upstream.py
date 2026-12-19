@@ -804,14 +804,26 @@ def _tekken_file(files):
     return None
 
 
+def _is_companion_gguf(name):
+    base = Path(name).name.lower()
+    return base.startswith("mtp-") or base.startswith("mmproj")
+
+
 def _mistral_gguf_files(files):
-    root = sorted(n for n in files if "/" not in n and n.endswith(".gguf"))
+    root = sorted(
+        n
+        for n in files
+        if "/" not in n and n.endswith(".gguf") and not _is_companion_gguf(n)
+    )
     if root:
         return root
     return sorted(
         n
         for n in files
-        if n.startswith("target/") and n.count("/") == 1 and n.endswith(".gguf")
+        if n.startswith("target/")
+        and n.count("/") == 1
+        and n.endswith(".gguf")
+        and not _is_companion_gguf(n)
     )
 
 

@@ -242,26 +242,74 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
   return opts;
 }
 
-std::filesystem::path NemoChonkModel::findGgufInDirectory(const std::filesystem::path &path) {
+namespace {
+bool isCompanionGguf(const std::filesystem::path &p) {
+  std::string name = p.filename().string();
+  for (char &c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return name.rfind("mtp-", 0) == 0 || name.rfind("mmproj", 0) == 0;
+}
+
+std::string shardStemPrefix(const std::filesystem::path &p) {
+  const std::string stem = p.stem().string();
+  const size_t pos = stem.rfind("-00001-of-");
+  if (pos != std::string::npos) return stem.substr(0, pos);
+  const size_t ofPos = stem.rfind("-of-");
+  if (ofPos != std::string::npos && ofPos >= 6 && stem[ofPos - 6] == '-') {
+    return stem.substr(0, ofPos - 6);
+  }
+  return stem;
+}
+}  // namespace
+
+std::vector<std::filesystem::path> NemoChonkModel::findGgufsInDirectory(const std::filesystem::path &path) {
   std::error_code ec;
-  if (std::filesystem::is_regular_file(path, ec)) return path;
+  if (std::filesystem::is_regular_file(path, ec)) {
+    const std::string stem = path.stem().string();
+    const size_t ofPos = stem.rfind("-of-");
+    if (ofPos != std::string::npos && ofPos >= 6 && stem[ofPos - 6] == '-') {
+      const std::string prefix = shardStemPrefix(path);
+      const std::string suffix = stem.substr(ofPos);
+      std::vector<std::filesystem::path> parts;
+      for (const auto &entry : std::filesystem::directory_iterator(path.parent_path(), ec)) {
+        if (!std::filesystem::is_regular_file(entry.path(), ec) || entry.path().extension() != ".gguf") continue;
+        const std::string s = entry.path().stem().string();
+        if (s.rfind(prefix + "-", 0) == 0 && s.size() > prefix.size() + suffix.size() &&
+            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0) {
+          parts.push_back(entry.path());
+        }
+      }
+      if (!parts.empty()) {
+        std::sort(parts.begin(), parts.end());
+        return parts;
+      }
+    }
+    return {path};
+  }
   if (!std::filesystem::is_directory(path, ec))
     throw std::runtime_error("NemoChonk model path does not exist: " + path.string());
   std::vector<std::filesystem::path> ggufs;
   for (const auto &entry : std::filesystem::directory_iterator(path, ec)) {
-    if (entry.is_regular_file(ec) && entry.path().extension() == ".gguf")
+    if (std::filesystem::is_regular_file(entry.path(), ec) && entry.path().extension() == ".gguf" &&
+        !isCompanionGguf(entry.path())) {
       ggufs.push_back(entry.path());
+    }
   }
   if (ggufs.empty())
     throw std::runtime_error("no GGUF file found in " + path.string());
   std::sort(ggufs.begin(), ggufs.end());
-  return ggufs.front();
+  const std::string firstFamily = shardStemPrefix(ggufs.front());
+  for (const auto &g : ggufs) {
+    if (shardStemPrefix(g) != firstFamily) {
+      throw std::runtime_error("multiple concurrent GGUF quantizations found in " + path.string());
+    }
+  }
+  return ggufs;
 }
 
 bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept {
   try {
-    const auto ggufPath = findGgufInDirectory(targetDir);
-    const OpenGguf open({ggufPath}, SourceContents::Headers);
+    const auto ggufPaths = findGgufsInDirectory(targetDir);
+    const OpenGguf open(ggufPaths, SourceContents::Headers);
     return open.file().metadata().architecture() == "nemochonk";
   } catch (...) {
     return false;
@@ -269,13 +317,18 @@ bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir
 }
 
 void NemoChonkModel::inspect(const std::filesystem::path &targetDir) {
-  const auto ggufPath = findGgufInDirectory(targetDir);
-  const OpenGguf open({ggufPath}, SourceContents::Headers);
+  const auto ggufPaths = findGgufsInDirectory(targetDir);
+  const OpenGguf open(ggufPaths, SourceContents::Headers);
   const GgufFile &file = open.file();
   if (file.metadata().architecture() != "nemochonk")
     throw std::invalid_argument("expected nemochonk GGUF architecture, got: " + file.metadata().architecture());
   const uint32_t blocks = requireU32(file, "nemochonk.block_count");
-  const uint32_t vocab = requireU32(file, "nemochonk.vocab_size");
+  uint32_t vocab = 0;
+  if (const auto v = file.metadata().integerValue("nemochonk.vocab_size")) {
+    vocab = static_cast<uint32_t>(*v);
+  } else {
+    vocab = static_cast<uint32_t>(file.require("token_embd.weight").rows());
+  }
   if (vocab != vocabulary)
     throw std::invalid_argument("unexpected NemoChonk vocabulary size: " + std::to_string(vocab));
   static_cast<void>(file.require("token_embd.weight"));
@@ -300,7 +353,7 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
-  loadWeights(findGgufInDirectory(ggufPath));
+  loadWeights(findGgufsInDirectory(ggufPath));
   allocateStateAndScratch();
   initAneMixer();
   initAneFfn();
@@ -383,8 +436,8 @@ void NemoChonkModel::restoreAne() {
   }
 }
 
-void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
-  openGguf_ = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{ggufPath});
+void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufPaths) {
+  openGguf_ = std::make_unique<OpenGguf>(ggufPaths);
   const GgufFile &file = openGguf_->file();
   const GgufMetadata &meta = file.metadata();
 
@@ -393,7 +446,14 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
 
   config_.blocks = requireU32(file, "nemochonk.block_count");
   config_.hidden = requireU32(file, "nemochonk.embedding_length");
-  config_.vocab = requireU32(file, "nemochonk.vocab_size");
+  if (const auto v = file.metadata().integerValue("nemochonk.vocab_size")) {
+    config_.vocab = static_cast<uint32_t>(*v);
+  } else {
+    config_.vocab = static_cast<uint32_t>(file.require("token_embd.weight").rows());
+  }
+  if (config_.vocab != vocabulary) {
+    throw std::runtime_error("unexpected NemoChonk vocabulary size: " + std::to_string(config_.vocab));
+  }
   config_.denseFfn = requireU32(file, "nemochonk.feed_forward_length");
   config_.attnHeads = requireU32(file, "nemochonk.attention.head_count");
   config_.headDim = requireU32(file, "nemochonk.attention.key_length");
