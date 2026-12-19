@@ -59,13 +59,13 @@ struct NemoChonkOptions final {
   NemoKvFormat kvFormat = NemoKvFormat::BFloat16;
   ops::Int8Activations int8Activations = ops::Int8Activations::Off;
   bool aneMixer = true;
-  uint32_t aneGdpMoeBlocks = 4;    // 0..4 blocks of [4608, 3072] on GDP+MoE layers (overlapped with Shortcut MoE)
+  uint32_t aneGdpMoeBlocks = 3;    // 0..4 blocks of [4608, 3072] on GDP+MoE layers (overlapped with Shortcut MoE)
   uint32_t aneGdpDenseBlocks = 1;  // 0..3 blocks of [4608, 3072] on non-MoE GDP layers (1 ANE + 3 GPU balanced)
   bool aneDsaMoe = true;           // Offload dsaQkv [4608, 3072] on DSA+MoE layers (overlapped with Shortcut MoE)
   bool aneFfn = true;              // Channel-split MoE Shared Experts & Dense FFNs onto ANE (FP16 clamped-ReLU^2)
-  uint32_t aneFfnBlockCols = 1536; // Intermediate channels per ANE FFN eval (1024, 1536, 2048)
-  uint32_t aneDenseFfnBlocks = 3;  // Blocks of aneFfnBlockCols per Dense FFN layer (4608 ANE / 7680 GPU balanced)
-  uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1536 ANE / 2560 GPU balanced)
+  uint32_t aneFfnBlockCols = 1024; // Intermediate channels per ANE FFN eval (1024, 1536, 2048)
+  uint32_t aneDenseFfnBlocks = 3;  // Blocks of aneFfnBlockCols per Dense FFN layer (3072 ANE / 9216 GPU balanced)
+  uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1024 ANE / 3072 GPU balanced)
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
 };
 
