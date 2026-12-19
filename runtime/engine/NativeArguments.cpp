@@ -129,9 +129,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
     if (option == "--kv-format") {
-      const std::optional<kv::Format> format = kv::parseFormat(value);
-      if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
-      result.kvFormat = *format;
+      result.kvFormatExplicit = true;
+      if ((result.residentKvFp8 = (value == "fp8")) == false) {
+        const auto fmt = kv::parseFormat(value);
+        if (!fmt) throw UsageError("--kv-format requires " + kv::formatChoices());
+        result.kvFormat = *fmt;
+      }
     } else if (option == "--state-format") {
       if (value != "fp32" && value != "bf16")
         throw UsageError("--state-format requires fp32 or bf16");
@@ -265,11 +268,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>(argv[3], "MAX_CONTEXT");
   if (result.residentTarget) {
-    if (loopAdapter || result.persistentCache || result.lanes != 1)
-      throw UsageError("this target runs one request at a time without a loop adapter or persistent cache");
-    if (result.maxContext > model::NemoChonkModel::maximumContext)
-      throw UsageError("MAX_CONTEXT exceeds the target's native context");
+    if (loopAdapter || result.persistentCache || result.lanes != 1) throw UsageError("this target runs one request at a time without a loop adapter or persistent cache");
+    if (result.kvFormatExplicit && !result.residentKvFp8 && result.kvFormat != kv::Format::BFloat16) throw UsageError("--kv-format for resident targets requires bf16 or fp8");
+    if (result.maxContext > model::NemoChonkModel::maximumContext) throw UsageError("MAX_CONTEXT exceeds the target's native context");
   } else {
+    if (result.residentKvFp8) throw UsageError("--kv-format requires " + kv::formatChoices());
     try {
       result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);
     } catch (const std::invalid_argument &error) {

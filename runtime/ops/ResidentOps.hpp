@@ -72,6 +72,29 @@ void addDsaMqaPrefill(metal::CommandGraph &graph, const metal::MetalBuffer &qkv,
                       const metal::MetalBuffer &vScales, const metal::MetalBuffer &topk, const metal::MetalBuffer &out,
                       const metal::MetalBuffer &pageTable, const NemoDsaMqaParams &params);
 
+void addDsaWriteCacheBf16(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &ikRaw,
+                          const metal::MetalBuffer &kNormW, const metal::MetalBuffer &kNormB,
+                          const metal::MetalBuffer &kCache, const metal::MetalBuffer &vCache,
+                          const metal::MetalBuffer &ikCache, const metal::MetalBuffer &pageTable,
+                          const NemoDsaWriteParams &params);
+
+void addDsaIndexerChunkBf16(metal::CommandGraph &graph, const metal::MetalBuffer &iq,
+                            const metal::MetalBuffer &ikCache, const metal::MetalBuffer &iw,
+                            const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,
+                            const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
+                            const NemoDsaIndexerParams &params);
+
+void addDsaMqaDecodeBf16(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
+                         const metal::MetalBuffer &vCache, const metal::MetalBuffer &topk,
+                         const metal::MetalBuffer &partialM, const metal::MetalBuffer &partialL,
+                         const metal::MetalBuffer &partialO, const metal::MetalBuffer &pageTable,
+                         const metal::MetalBuffer &out, const NemoDsaMqaParams &params);
+
+void addDsaMqaPrefillBf16(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
+                          const metal::MetalBuffer &vCache, const metal::MetalBuffer &topk,
+                          const metal::MetalBuffer &out, const metal::MetalBuffer &pageTable,
+                          const NemoDsaMqaParams &params);
+
 void addClampedRelu2(metal::CommandGraph &graph, const metal::MetalBuffer &buf, const NemoClampedRelu2Params &params);
 
 void addBiasedRouteAndGroup(metal::CommandGraph &graph, const MoeScratch &scratch, const metal::MetalBuffer &bias,

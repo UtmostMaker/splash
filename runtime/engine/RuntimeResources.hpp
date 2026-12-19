@@ -108,6 +108,7 @@ struct CacheDiskQuota final {
 
 struct RuntimeResourcesConfig {
   kv::Format kvFormat = kv::Format::Int8;
+  bool residentKvFp8 = false;
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // Cached states keep stateFormat rather than codes (--cached-states exact).
   bool exactCachedStates = false;

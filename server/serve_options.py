@@ -854,7 +854,7 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16", "nvfp4"),
+            choices=("int8", "bf16", "nvfp4", "fp8"),
             default="int8",
             help="target KV cache storage (default: int8); bf16 uses about "
             "twice the memory; nvfp4, for Qwen4-35B-A3B alone, stores the "
@@ -1451,7 +1451,7 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--max-concurrent-requests": 1,
     "--max-cache-disk": 0,
     "--expert-memory": "off",
-    "--kv-format": "bf16",
+
     "--activations": "bf16",
     "--verify-rows": "all",
     "--weights": "original",

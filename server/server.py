@@ -1544,6 +1544,10 @@ class OptionError(Exception):
 
 def _resident_options(args):
     """Match the fixed layout of the resident target before spawning it."""
+    if args.kv_format == "int8":
+        args.kv_format = "bf16"
+    elif args.kv_format not in ("bf16", "fp8"):
+        raise OptionError("This model supports --kv-format bf16 or fp8")
     for option in serve_options.SERVE_OPTIONS:
         if option.flag not in serve_options.RESIDENT_OPTIONS:
             continue

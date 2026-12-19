@@ -51,9 +51,12 @@ struct NemoChonkConfig final {
   float reluClamp = 16.0f;
 };
 
+enum class NemoKvFormat : uint8_t { BFloat16, Fp8E4M3 };
+
 struct NemoChonkOptions final {
   uint32_t maxSeqLen = 8192;
   uint32_t maxChunkRows = 512;
+  NemoKvFormat kvFormat = NemoKvFormat::BFloat16;
   ops::Int8Activations int8Activations = ops::Int8Activations::Off;
   bool aneMixer = true;
   uint32_t aneGdpMoeBlocks = 4;    // 0..4 blocks of [4608, 3072] on GDP+MoE layers (overlapped with Shortcut MoE)
@@ -101,13 +104,18 @@ public:
   static constexpr uint32_t pageCount(uint32_t context) noexcept {
     return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
   }
-  static constexpr uint64_t pageBytes() noexcept {
-    // 8 DSA layers * kv::kPageTokens (32) * (2*(256+2) K/V + (128+1) IK) block-scaled FP8 E4M3 + UE8M0 scales.
-    return 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
+  static constexpr uint64_t pageBytes(NemoKvFormat format = NemoKvFormat::BFloat16) noexcept {
+    // 8 DSA layers * kv::kPageTokens (32) * (K + V (256 each) + IK (128))
+    return format == NemoKvFormat::BFloat16
+               ? 8ULL * kv::kPageTokens * (2ULL * 256u * 2u + 128u * 2u)
+               : 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
-  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
-  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
-  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
+                                              NemoKvFormat format = NemoKvFormat::BFloat16) noexcept;
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
+                                            NemoKvFormat format = NemoKvFormat::BFloat16) noexcept;
+  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled,
+                                                          NemoKvFormat format = NemoKvFormat::BFloat16) noexcept;
   [[nodiscard]] static std::vector<std::filesystem::path> findGgufsInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
   static void inspect(const std::filesystem::path &targetDir);
@@ -135,6 +143,11 @@ public:
 
   // Reset all recurrent GDP states and page table to position 0.
   void reset();
+
+  // Composite GDP recurrent state snapshot size and capture/restore for prefix cache.
+  [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept;
+  void captureState(std::span<uint8_t> dst) const;
+  void restoreState(uint32_t boundary, std::span<const uint8_t> src);
 
   // Paged KV management for Splash's resident server path.
   void copyPage(uint32_t from, uint32_t to);

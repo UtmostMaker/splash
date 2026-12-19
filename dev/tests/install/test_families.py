@@ -19,7 +19,6 @@ UNUSABLE = {
         "--max-concurrent-requests",
         "--max-cache-disk",
         "--expert-memory",
-        "--kv-format",
         "--activations",
         "--verify-rows",
         "--chat-template-file",

@@ -56,6 +56,8 @@ struct NativeArguments final {
   // ~/Library/Caches/Splash/prefix-cache.
   std::filesystem::path cacheRoot;
   kv::Format kvFormat = kv::Format::Int8;
+  bool kvFormatExplicit = false;
+  bool residentKvFp8 = false;
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;

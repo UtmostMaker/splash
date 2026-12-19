@@ -366,6 +366,15 @@ int main(int argc, char **argv) {
         else if (arg == "--chunk" && i + 1 < argc) opts.maxChunkRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--max-seq" && i + 1 < argc) opts.maxSeqLen = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--int8") opts.int8Activations = ops::Int8Activations::On;
+        else if (arg == "--kv-format" && i + 1 < argc) {
+          const std::string fmt = argv[++i];
+          if (fmt == "bf16") opts.kvFormat = NemoKvFormat::BFloat16;
+          else if (fmt == "fp8") opts.kvFormat = NemoKvFormat::Fp8E4M3;
+          else {
+            std::fprintf(stderr, "invalid --kv-format (expected bf16 or fp8): %s\n", fmt.c_str());
+            return 2;
+          }
+        }
         else if (arg == "--no-ane-mixer") opts.aneMixer = false;
         else if (arg == "--ane-mixer") opts.aneMixer = true;
         else if (arg == "--ane-gdp-moe-blocks" && i + 1 < argc)

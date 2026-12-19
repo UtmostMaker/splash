@@ -238,6 +238,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
       config.resources.cacheRoot.empty() && !caches.empty())
     config.resources.cacheRoot = caches / "prefix-cache";
   config.resources.kvFormat = arguments.kvFormat;
+  config.resources.residentKvFp8 = arguments.residentKvFp8;
   config.resources.stateFormat = arguments.stateFormat;
   config.resources.exactCachedStates = arguments.exactCachedStates;
   config.resources.maximumImagePatches = arguments.maxImagePatches;
@@ -335,11 +336,12 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
                                                          resources.maximumMemoryBytes, physical);
   const bool aneEnabled = ResidentModel::aneRequested(resources.aneFfn.enabled);
-  const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled);
+  const bool kvFp8 = resources.residentKvFp8;
+  const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled, kvFp8);
   core.maxContext = context;
   core.maxImagePatches = 0;
-  logLine("Resident target: context " + std::to_string(context) + " tokens, Neural Engine " +
-          (aneEnabled ? "on" : "off"));
+  logLine("Resident target: context " + std::to_string(context) + " tokens, KV " +
+          (kvFp8 ? "fp8" : "bf16") + ", Neural Engine " + (aneEnabled ? "on" : "off"));
 
   MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
                           EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, 0);
@@ -349,9 +351,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled);
+    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled, kvFp8);
     const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled);
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled, kvFp8);
     });
     if (!result) {
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +

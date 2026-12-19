@@ -76,18 +76,10 @@ void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, cons
   graph.add("nemo_layernorm_bf16", {in, weight, bias, out}, params, {params.rows, 1, 1}, {256, 1, 1});
 }
 
-void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
-                        const metal::MetalBuffer &ikScales, const metal::MetalBuffer &iw,
-                        const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,
-                        const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
-                        const NemoDsaIndexerParams &params) {
-  if (params.q_rows >= 8u) {
-    graph.add("nemo_dsa_indexer_scores_prefill", {iq, ikCache, ikScales, iw, scores, pageTable}, params,
-              {(params.kv_len + 31u) / 32u, (params.q_rows + 15u) / 16u, 1}, {32, 4, 1});
-  } else {
-    graph.add("nemo_dsa_indexer_scores", {iq, ikCache, ikScales, iw, scores, pageTable}, params,
-              {(params.kv_len + 127u) / 128u, params.q_rows, 1}, {32, 4, 1});
-  }
+namespace {
+void addDsaIndexerTopkDispatches(metal::CommandGraph &graph, const metal::MetalBuffer &scores,
+                                 const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
+                                 const NemoDsaIndexerParams &params) {
   if (params.q_rows == 1u) {
     const uint32_t n = params.first_pos + 1u;
     const uint32_t groups = std::clamp((n + 1023u) / 1024u, 1u, 64u);
@@ -102,6 +94,37 @@ void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq
   } else {
     graph.add("nemo_dsa_indexer_topk", {scores, topk}, params, {params.q_rows, 1, 1}, {256, 1, 1});
   }
+}
+}  // namespace
+
+void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
+                        const metal::MetalBuffer &ikScales, const metal::MetalBuffer &iw,
+                        const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,
+                        const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
+                        const NemoDsaIndexerParams &params) {
+  if (params.q_rows >= 8u) {
+    graph.add("nemo_dsa_indexer_scores_prefill", {iq, ikCache, ikScales, iw, scores, pageTable}, params,
+              {(params.kv_len + 31u) / 32u, (params.q_rows + 15u) / 16u, 1}, {32, 4, 1});
+  } else {
+    graph.add("nemo_dsa_indexer_scores", {iq, ikCache, ikScales, iw, scores, pageTable}, params,
+              {(params.kv_len + 127u) / 128u, params.q_rows, 1}, {32, 4, 1});
+  }
+  addDsaIndexerTopkDispatches(graph, scores, topkScratch, topk, params);
+}
+
+void addDsaIndexerChunkBf16(metal::CommandGraph &graph, const metal::MetalBuffer &iq,
+                            const metal::MetalBuffer &ikCache, const metal::MetalBuffer &iw,
+                            const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,
+                            const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
+                            const NemoDsaIndexerParams &params) {
+  if (params.q_rows >= 8u) {
+    graph.add("nemo_dsa_indexer_scores_prefill_bf16", {iq, ikCache, iw, scores, pageTable}, params,
+              {(params.kv_len + 31u) / 32u, (params.q_rows + 15u) / 16u, 1}, {32, 4, 1});
+  } else {
+    graph.add("nemo_dsa_indexer_scores_bf16", {iq, ikCache, iw, scores, pageTable}, params,
+              {(params.kv_len + 127u) / 128u, params.q_rows, 1}, {32, 4, 1});
+  }
+  addDsaIndexerTopkDispatches(graph, scores, topkScratch, topk, params);
 }
 
 void addDsaMqaDecode(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
@@ -122,6 +145,35 @@ void addDsaMqaPrefill(metal::CommandGraph &graph, const metal::MetalBuffer &qkv,
                       const metal::MetalBuffer &vScales, const metal::MetalBuffer &topk, const metal::MetalBuffer &out,
                       const metal::MetalBuffer &pageTable, const NemoDsaMqaParams &params) {
   graph.add("nemo_dsa_mqa_prefill", {qkv, kCache, kScales, vCache, vScales, topk, out, pageTable}, params,
+            {1, 1, params.q_rows}, {32, 4, 1});
+}
+
+void addDsaWriteCacheBf16(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &ikRaw,
+                          const metal::MetalBuffer &kNormW, const metal::MetalBuffer &kNormB,
+                          const metal::MetalBuffer &kCache, const metal::MetalBuffer &vCache,
+                          const metal::MetalBuffer &ikCache, const metal::MetalBuffer &pageTable,
+                          const NemoDsaWriteParams &params) {
+  graph.add("nemo_dsa_write_cache_bf16", {qkv, ikRaw, kNormW, kNormB, kCache, vCache, ikCache, pageTable}, params,
+            {params.rows, 1, 1}, {128, 1, 1});
+}
+
+void addDsaMqaDecodeBf16(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
+                         const metal::MetalBuffer &vCache, const metal::MetalBuffer &topk,
+                         const metal::MetalBuffer &partialM, const metal::MetalBuffer &partialL,
+                         const metal::MetalBuffer &partialO, const metal::MetalBuffer &pageTable,
+                         const metal::MetalBuffer &out, const NemoDsaMqaParams &params) {
+  graph.add("nemo_dsa_mqa_decode_split_bf16",
+            {qkv, kCache, vCache, topk, partialM, partialL, partialO, pageTable}, params,
+            {params.splits, 1, params.q_rows}, {32, 16, 1});
+  graph.add("nemo_dsa_mqa_decode_reduce", {partialM, partialL, partialO, out}, params,
+            {params.n_heads, params.q_rows, 1}, {256, 1, 1});
+}
+
+void addDsaMqaPrefillBf16(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
+                          const metal::MetalBuffer &vCache, const metal::MetalBuffer &topk,
+                          const metal::MetalBuffer &out, const metal::MetalBuffer &pageTable,
+                          const NemoDsaMqaParams &params) {
+  graph.add("nemo_dsa_mqa_prefill_bf16", {qkv, kCache, vCache, topk, out, pageTable}, params,
             {1, 1, params.q_rows}, {32, 4, 1});
 }
 
