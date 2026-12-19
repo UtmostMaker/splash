@@ -303,7 +303,17 @@ def _inspect(target, mmproj, language_only, scratch):
         repo = hub.Repository.local_directory(target)
         if upstream.is_mistral_gguf(repo):
             if mmproj:
-                raise ModelError("a resident Mistral GGUF target takes no vision projector")
+                files = dict(repo.paths)
+                if (
+                    mmproj.name in files
+                    and files[mmproj.name].resolve() != mmproj.resolve()
+                ):
+                    raise ModelError(f"{mmproj} is named as one of the target's files")
+                files[mmproj.name] = mmproj
+                repo = hub.Repository.local_files(str(target), files)
+                return repo, upstream.mistral_gguf_target(
+                    repo, scratch, mmproj=mmproj.name
+                )
             return repo, upstream.mistral_gguf_target(repo, scratch)
         # The files at its root are the target's: a safetensors file in a
         # subdirectory, a draft's say, makes no MLX model.

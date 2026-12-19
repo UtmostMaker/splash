@@ -337,11 +337,17 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                                          resources.maximumMemoryBytes, physical);
   const bool aneEnabled = ResidentModel::aneRequested(resources.aneFfn.enabled);
   const bool kvFp8 = resources.residentKvFp8;
-  const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled, kvFp8);
+  std::error_code visionErr;
+  const bool hasVision = std::filesystem::is_regular_file(resources.modelRoot / "vision/mmproj.gguf", visionErr);
+  const uint32_t context =
+      core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled, kvFp8, hasVision);
   core.maxContext = context;
-  core.maxImagePatches = 0;
+  core.maxImagePatches =
+      hasVision ? std::min(resources.maximumImagePatches, ResidentModel::defaultImagePatches) : 0u;
+  core.imagePatchPixels = hasVision ? ResidentModel::imagePatchPixels : ops::kImagePatchPixels;
   logLine("Resident target: context " + std::to_string(context) + " tokens, KV " +
-          (kvFp8 ? "fp8" : "bf16") + ", Neural Engine " + (aneEnabled ? "on" : "off"));
+          (kvFp8 ? "fp8" : "bf16") + ", Neural Engine " + (aneEnabled ? "on" : "off") +
+          (hasVision ? ", vision on" : ""));
 
   MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
                           EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, 0);
@@ -351,9 +357,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled, kvFp8);
+    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled, kvFp8, hasVision);
     const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled, kvFp8);
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled, kvFp8,
+                                               core.maxImagePatches);
     });
     if (!result) {
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -371,6 +378,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
 
   protocol::ProtocolLimits limits;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
+  limits.imagePatchPixels = core.imagePatchPixels;
   NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);
   loop.serveStatus([&] {
@@ -407,7 +415,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
   loop.announceReady({.maxConcurrentRequests = 1,
                       .maxContextTokens = context,
-                      .vision = false,
+                      .vision = hasVision,
                       .vocabularySize = core.vocabularySize,
                       .stopTokens = {2},
                       .maskRows = 1});

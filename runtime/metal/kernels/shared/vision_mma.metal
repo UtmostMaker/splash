@@ -114,10 +114,10 @@ inline void gemm(device const bfloat *input, device const bfloat *weights,
 // in the fragment layout PV = V^T P^T takes as its B operand, so the online
 // softmax runs in registers; P is rounded to bf16 as the MPP kernel rounds
 // its probabilities, and the row sums keep the unrounded exponents.
-constexpr constant uint kRows = SPLASH_DENSE_ATTENTION_MMA_ROWS, kKeys = 32;
+constexpr constant uint kRows = SPLASH_DENSE_ATTENTION_MMA_ROWS;
 constexpr constant uint kThreads = SPLASH_DENSE_ATTENTION_MMA_THREADS;
 static_assert(kThreads / 32 * 8 == kRows, "eight rows per simdgroup");
-template <uint kHeadDim>
+template <uint kHeadDim, uint kKeys = 32>
 inline void attention(device const bfloat *queries, device const bfloat *keys,
                       device const bfloat *values, device bfloat *output,
                       constant DenseAttentionParams &p, uint2 tg, uint sg, uint lane,
@@ -281,7 +281,7 @@ template [[host_name("dense_linear_mma_inkling_ffn_down")]] kernel DenseScaledKe
     dense_mma_scaled_residual<32, 256, 4096, 1024>;
 #undef DENSE_MMA_GEMM
 
-template <uint Dimensions>
+template <uint Dimensions, uint Keys = 32>
 kernel void dense_attention_mma(device bfloat *queries [[buffer(0)]],
                                  device bfloat *keys [[buffer(1)]],
                                  device bfloat *values [[buffer(2)]],
@@ -290,12 +290,13 @@ kernel void dense_attention_mma(device bfloat *queries [[buffer(0)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-  alignas(16) threadgroup float stage_k[vision_mma::kKeys * (splash_dense_attention_padded(Dimensions) + 4)];
-  alignas(16) threadgroup float stage_v[vision_mma::kKeys * Dimensions];
-  vision_mma::attention<Dimensions>(queries, keys, values, output, params, tg, sg, lane, stage_k, stage_v);
+  alignas(16) threadgroup float stage_k[Keys * (splash_dense_attention_padded(Dimensions) + 4)];
+  alignas(16) threadgroup float stage_v[Keys * Dimensions];
+  vision_mma::attention<Dimensions, Keys>(queries, keys, values, output, params, tg, sg, lane, stage_k, stage_v);
 }
 
 using DenseAttentionKernel = void(device bfloat *, device bfloat *, device bfloat *, device bfloat *,
                                   constant DenseAttentionParams &, uint2, uint, uint);
 template [[host_name("dense_attention_mma_64")]] kernel DenseAttentionKernel dense_attention_mma<64>;
 template [[host_name("dense_attention_mma_72")]] kernel DenseAttentionKernel dense_attention_mma<72>;
+template [[host_name("dense_attention_mma_128")]] kernel DenseAttentionKernel dense_attention_mma<128, 16>;

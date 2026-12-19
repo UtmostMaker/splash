@@ -3,10 +3,17 @@
 import json
 from pathlib import Path
 
+import numpy as np
 from llguidance.tiktoken import lltokenizer_from_encoding
-from mistral_common.exceptions import MistralCommonException
+from mistral_common.exceptions import (
+    InvalidMessageStructureException,
+    MistralCommonException,
+)
+from mistral_common.protocol.instruct.messages import Roles
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.validator import MistralRequestValidatorV15
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+from mistral_common.tokens.tokenizers.image import ImageEncoding
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 from tiktoken import Encoding
@@ -16,6 +23,48 @@ from .chat_format import TEKKEN
 from .chat_messages import image_urls
 from .errors import APIError, remaining_request_time
 from .frontend import RenderedPrompt, _head_tokens
+
+
+def _placeholder(_chunk):
+    # Splash has validated the data URL. Keep the pixels in its image cache
+    # until the engine requests them, just as for Jinja prompts.
+    return ImageEncoding(tokens=[10], image=np.empty(0))
+
+
+class _TekkenValidator(MistralRequestValidatorV15):
+    def _validate_message_order(self, messages):
+        # InstructTokenizerV15 encodes any SystemMessage in place as
+        # [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]. Allow later system turns after
+        # tool results and non-tool-call assistant turns (matching
+        # server/chat_templates.py), while still rejecting system turns that
+        # split a tool call from its tool results.
+        previous = None
+        for message in messages:
+            if previous is not None:
+                if previous.role == Roles.system:
+                    expected = {Roles.user, Roles.assistant, Roles.system}
+                elif previous.role == Roles.user:
+                    expected = {Roles.assistant, Roles.system, Roles.user}
+                elif previous.role == Roles.assistant:
+                    expected = {Roles.assistant, Roles.user, Roles.tool}
+                    if not previous.tool_calls:
+                        expected.add(Roles.system)
+                elif previous.role == Roles.tool:
+                    expected = {
+                        Roles.assistant,
+                        Roles.tool,
+                        Roles.user,
+                        Roles.system,
+                    }
+                else:
+                    raise InvalidMessageStructureException(
+                        f"Unexpected role '{previous.role}'"
+                    )
+                if message.role not in expected:
+                    raise InvalidMessageStructureException(
+                        f"Unexpected role '{message.role}' after role '{previous.role}'"
+                    )
+            previous = message
 
 
 class Tekken:
@@ -33,19 +82,27 @@ class Tekken:
     reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
 
     def __init__(self, path: Path):
-        self.mistral = MistralTokenizer.from_file(path)
-        tok = self.mistral.instruct_tokenizer.tokenizer
+        mistral = MistralTokenizer.from_file(path)
+        tok = mistral.instruct_tokenizer.tokenizer
         if (
             not isinstance(tok, Tekkenizer)
             or tok.version != "v15"
             or tok.num_special_tokens != 1000
         ):
             raise ValueError("expected Tekken v15 with 1000 special tokens")
+        self.mistral = MistralTokenizer(
+            mistral.instruct_tokenizer,
+            validator=_TekkenValidator(mode=mistral.mode),
+            request_normalizer=mistral._instruct_request_normalizer,
+        )
+        self.mistral.instruct_tokenizer.image_encoder = _placeholder
         self.tok = tok
         self.eos_token_id = tok.eos_id
         special = {tok.id_to_piece(i): i for i in range(tok.num_special_tokens)}
         if (
             special.get("[THINK]") != 34
+            or [special.get(tag) for tag in ("[IMG]", "[IMG_BREAK]", "[IMG_END]")]
+            != [10, 12, 13]
             or special.get("[AVAILABLE_TOOLS]") != 5
             or special.get(TEKKEN.call_syntax.name_close)
             != TEKKEN.call_syntax.name_close_id
@@ -76,6 +133,10 @@ class Tekken:
         vocab = {b.decode("latin1").translate(table): i for b, i in regular.items()}
         self.backend_tokenizer = Tokenizer(models.WordLevel(vocab=vocab | special))
         self.backend_tokenizer.decoder = decoders.ByteLevel()
+        self._turn_openings = tuple(
+            tuple(self.encode(text, add_special_tokens=False))
+            for text in TEKKEN.turn_openings
+        )
 
     def convert_tokens_to_ids(self, text):
         return self.tok.get_special_token(text)
@@ -153,13 +214,18 @@ class Tekken:
         ids = tokens + suffix
         text = self.decode(ids)
         remaining_request_time(deadline)
+        positions = [i for i, token in enumerate(ids) if token == 10]
+        if len(positions) != len(images):
+            raise APIError(400, "Unexpected image placeholders", "invalid_messages")
         return RenderedPrompt(
             text,
             ids,
             images,
             image_urls(messages),
-            [],
+            positions,
             thinking and add_generation_prompt,
             len(suffix),
-            _head_tokens(messages, None, ids, turn_openings),
+            _head_tokens(
+                messages, prompt.tools, ids, self._turn_openings or turn_openings
+            ),
         )

@@ -1716,7 +1716,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             std::optional<gguf::WeightModes> *weights) {
   @autoreleasepool {
     if (targetFormat == "mistral") {
-      if (draft || visionFormat != "none" || !targetHeaders)
+      if (draft || (visionFormat != "none" && visionFormat != "gguf") || !targetHeaders)
         throw std::invalid_argument("expected a resident Mistral GGUF target without an external draft");
       NemoChonkModel::inspect(*targetHeaders);
       return NemoChonkModel::family;
@@ -1761,6 +1761,11 @@ void checkVisionSource(std::string_view targetFormat, std::string_view visionFor
                        const std::filesystem::path &config, const std::filesystem::path &root,
                        SourceContents contents) {
   @autoreleasepool {
+    if (targetFormat == "mistral") {
+      if (visionFormat != "gguf") throw std::invalid_argument("a vision check needs a GGUF vision source");
+      NemoChonkModel::inspectVisionGguf(root / "vision", contents);
+      return;
+    }
     const ModelDescriptor descriptor =
         describeSourceModel({}, targetFormat, visionFormat, readObject(config, "upstream model config"), nil);
     if (descriptor.visionSource != VisionSource::Safetensors && descriptor.visionSource != VisionSource::Gguf)

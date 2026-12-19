@@ -21,14 +21,18 @@ public:
   struct StatePool;
   static constexpr uint32_t maximumContext = NemoChonkModel::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonkModel::vocabulary;
+  static constexpr uint32_t imagePatchPixels = NemoChonkModel::imagePatchPixels;
+  static constexpr uint32_t defaultImagePatches = NemoChonkModel::defaultImagePatches;
 
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
-                                              bool kvFp8 = false) noexcept {
-    return NemoChonkModel::requiredBytes(context, aneEnabled, kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16);
+                                              bool kvFp8 = false, bool hasVision = false) noexcept {
+    return NemoChonkModel::requiredBytes(context, aneEnabled,
+                                         kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16, hasVision);
   }
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
-                                            bool kvFp8 = false) noexcept {
-    return NemoChonkModel::autoContext(budgetBytes, aneEnabled, kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16);
+                                            bool kvFp8 = false, bool hasVision = false) noexcept {
+    return NemoChonkModel::autoContext(budgetBytes, aneEnabled,
+                                       kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16, hasVision);
   }
   [[nodiscard]] static bool aneRequested(bool neuralEngine) noexcept {
     const NemoChonkOptions opts = NemoChonkModel::optionsForServing(1, neuralEngine);
@@ -36,7 +40,7 @@ public:
   }
 
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  bool aneEnabled, bool kvFp8 = false);
+                  bool aneEnabled, bool kvFp8 = false, uint32_t maxImagePatches = 0);
   ~ResidentDecoder() override;
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;

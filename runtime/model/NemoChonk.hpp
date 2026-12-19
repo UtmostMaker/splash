@@ -6,11 +6,14 @@
 #include "metal/abi/NemoChonk.h"
 #include "model/WeightImages.hpp"
 #include "model/WeightMemory.hpp"
+#include "model/WeightSource.hpp"
 #include "ops/AneNemoFfn.hpp"
 #include "ops/AneNemoMixer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
 #include "ops/PagedKv.hpp"
+#include "ops/Pixtral.hpp"
+#include "ops/Vision.hpp"
 #include "ops/Weights.hpp"
 
 #include <cstdint>
@@ -20,6 +23,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace splash {
+struct ModelRequest;
+} // namespace splash
 
 namespace splash::model {
 
@@ -68,6 +75,7 @@ struct NemoChonkOptions final {
   uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1024 ANE / 3072 GPU balanced)
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
   bool enableMtp = true;           // Load companion blk.40 MTP predictor when present in directory
+  uint32_t maxImagePatches = 0;    // Maximum Pixtral patches per image (0 disables vision encoder)
 };
 
 struct NemoChonkStepStats final {
@@ -101,6 +109,8 @@ public:
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t defaultChunkRows = 512;
   static constexpr uint32_t kScoreRows = 64;
+  static constexpr uint32_t imagePatchPixels = ops::Pixtral::patch;
+  static constexpr uint32_t defaultImagePatches = ops::Pixtral::maxSide * ops::Pixtral::maxSide;
 
   static constexpr uint32_t pageCount(uint32_t context) noexcept {
     return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
@@ -112,15 +122,21 @@ public:
                : 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
-                                              NemoKvFormat format = NemoKvFormat::BFloat16) noexcept;
+                                              NemoKvFormat format = NemoKvFormat::BFloat16,
+                                              bool hasVision = false) noexcept;
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
-                                            NemoKvFormat format = NemoKvFormat::BFloat16) noexcept;
+                                            NemoKvFormat format = NemoKvFormat::BFloat16,
+                                            bool hasVision = false) noexcept;
   [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled,
-                                                          NemoKvFormat format = NemoKvFormat::BFloat16) noexcept;
+                                                          NemoKvFormat format = NemoKvFormat::BFloat16,
+                                                          uint32_t maxImagePatches = 0) noexcept;
   [[nodiscard]] static std::vector<std::filesystem::path> findGgufsInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static std::optional<std::filesystem::path> findMtpGgufInDirectory(const std::filesystem::path &path);
+  [[nodiscard]] static std::optional<std::filesystem::path> findVisionGgufInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
   static void inspect(const std::filesystem::path &targetDir);
+  static void inspectVisionGguf(const std::filesystem::path &visionDir,
+                                SourceContents contents = SourceContents::Files);
 
   NemoChonkModel(metal::MetalBackend &backend, const std::filesystem::path &ggufPath,
                  NemoChonkOptions options = {});
@@ -135,6 +151,8 @@ public:
   [[nodiscard]] uint64_t weightBytes() const noexcept { return weightBytes_; }
   [[nodiscard]] uint64_t stateBytes() const noexcept { return stateBytes_; }
   [[nodiscard]] uint64_t scratchBytes() const noexcept { return scratchBytes_; }
+  [[nodiscard]] uint64_t visionArenaBytes() const noexcept { return encoder_ ? encoder_->arenaBytes() : 0; }
+  [[nodiscard]] bool hasVision() const noexcept { return encoder_ != nullptr; }
   [[nodiscard]] uint64_t aneBytes() const noexcept {
     return (aneMixer_ ? aneMixer_->allocatedBytes() : 0) + (aneFfn_ ? aneFfn_->allocatedBytes() : 0);
   }
@@ -150,6 +168,8 @@ public:
 
   // Reset all recurrent GDP states and page table to position 0.
   void reset();
+  void prepareImages(const ::splash::ModelRequest &request);
+  void dropImages() noexcept;
 
   // Composite GDP recurrent state snapshot size and capture/restore for prefix cache.
   [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept;
@@ -265,8 +285,15 @@ private:
     ops::ExpertChunks expertChunks;
   };
 
+  struct ActiveImage final {
+    uint32_t offset = 0;
+    uint32_t count = 0;
+    metal::MetalBuffer embeddings;
+  };
+
   void loadWeights(const std::vector<std::filesystem::path> &ggufPaths);
   void loadMtpWeights();
+  void loadVisionWeights();
   void allocateStateAndScratch();
   void initAneMixer();
   void initAneFfn();
@@ -318,6 +345,10 @@ private:
   bool hasMtp_ = false;
   MtpWeights mtp_{};
   DsaState mtpState_{};
+  std::unique_ptr<OpenGguf> visionGguf_;
+  metal::MetalBuffer visionImage_;
+  std::unique_ptr<ops::Pixtral> encoder_;
+  std::vector<ActiveImage> activeImages_;
 
   // Shared constant buffers for MoE.
   metal::MetalBuffer slotTable_;

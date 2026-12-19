@@ -423,10 +423,16 @@ class Frontend:
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
 
-    @staticmethod
-    def _image_token_count(prompt_tokens, prepared):
+    def _image_token_count(self, prompt_tokens, prepared):
         """The prompt's length once each image's placeholder is widened."""
-        return len(prompt_tokens) + sum(image.tokens - 1 for image in prepared)
+        markers = (
+            sum(image.grid_height // 2 for image in prepared)
+            if self.chat_format == TEKKEN
+            else 0
+        )
+        return (
+            len(prompt_tokens) + markers + sum(image.tokens - 1 for image in prepared)
+        )
 
     def _expand_image_pads(self, prompt_tokens, prepared, positions):
         """Widens the template's single placeholder per image to the image's
@@ -451,7 +457,14 @@ class Frontend:
                     patch=image.patch,
                 )
             )
-            expanded.extend([pad_id] * image.tokens)
+            if self.chat_format == TEKKEN:
+                row = [pad_id] * (image.grid_width // 2) + [
+                    self.tokenizer.convert_tokens_to_ids("[IMG_BREAK]")
+                ]
+                expanded.extend(row * (image.grid_height // 2))
+                expanded[-1] = self.tokenizer.convert_tokens_to_ids("[IMG_END]")
+            else:
+                expanded.extend([pad_id] * image.tokens)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans)

@@ -5,15 +5,19 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/NemoChonk.h"
 #include "metal/abi/QuantFormat.h"
+#include "model/Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/Model.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/ResidentOps.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -219,34 +223,130 @@ private:
 // 8 reusable GDP composite state snapshots (~30.19 MiB each) reserved for prefix cache.
 constexpr uint64_t kStatePoolReserveBytes = 8ULL * 32ULL * (24ULL * 64ULL * 128ULL * 4ULL + 3ULL * 16896ULL * 4ULL);
 
-uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoKvFormat format) noexcept {
+uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoKvFormat format,
+                                       bool hasVision) noexcept {
   const uint64_t pages = pageCount(context);
   const uint64_t positions = pages * kv::kPageTokens;
   const uint64_t kvBytes = pages * pageBytes(format);
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
-  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + kStatePoolReserveBytes + kvBytes + scoreBytes;
+  const uint64_t visionBytes = hasVision ? (4000ULL << 20) : 0ULL;
+  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + kStatePoolReserveBytes + kvBytes + scoreBytes + visionBytes;
 }
 
-uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, NemoKvFormat format) noexcept {
+uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, NemoKvFormat format,
+                                     bool hasVision) noexcept {
   constexpr std::array<uint32_t, 9> kCandidates{
       1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096};
   const uint64_t targetBudget = budgetBytes > kAutoContextReserve ? budgetBytes - kAutoContextReserve : budgetBytes;
   for (uint32_t ctx : kCandidates) {
-    if (requiredBytes(ctx, aneEnabled, format) <= targetBudget) return ctx;
+    if (requiredBytes(ctx, aneEnabled, format, hasVision) <= targetBudget) return ctx;
   }
   return 4096;
 }
 
-NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled, NemoKvFormat format) noexcept {
+NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled, NemoKvFormat format,
+                                                   uint32_t maxImagePatches) noexcept {
   NemoChonkOptions opts;
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
   opts.maxChunkRows = defaultChunkRows;
+  opts.maxImagePatches = maxImagePatches;
   opts.kvFormat = format;
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
   opts.enableMtp = !envDisables("SPLASH_NEMO_MTP");
   return opts;
 }
+
+namespace {
+struct PixtralTensorSpec final {
+  std::string name;
+  uint64_t elems = 0;
+  uint64_t offset = 0;
+  std::array<uint64_t, 4> dims{};
+  uint32_t ndims = 0;
+  metal::MetalBuffer *target = nullptr;
+};
+
+void checkPixtralGgufMetadata(const GgufFile &file) {
+  const auto &m = file.metadata();
+  if (m.architecture() != "clip") throw GgufError("expected clip GGUF vision projector");
+  const std::string proj = m.stringValue("clip.projector_type")
+                               .value_or(m.stringValue("clip.vision.projector_type").value_or(""));
+  if (proj != "pixtral" || m.unsignedValue("clip.use_silu") != 1)
+    throw GgufError("unsupported Pixtral GGUF projector type");
+  auto reqU = [&](std::string_view key, uint64_t want) {
+    if (m.unsignedValue(key) != want) throw GgufError("unsupported Pixtral GGUF metadata " + std::string(key));
+  };
+  reqU("clip.vision.block_count", 30);
+  reqU("clip.vision.embedding_length", ops::Pixtral::hidden);
+  reqU("clip.vision.attention.head_count", 16);
+  reqU("clip.vision.feed_forward_length", ops::Pixtral::intermediate);
+  reqU("clip.vision.projection_dim", ops::Pixtral::output);
+  reqU("clip.vision.patch_size", ops::Pixtral::patch);
+  reqU("clip.vision.spatial_merge_size", 2);
+  reqU("clip.vision.image_size", 1540);
+  const auto theta = m.floatValue("clip.rope.freq_base");
+  if (!theta || std::fabs(*theta - 10000.0) > 1e-2) throw GgufError("unsupported Pixtral GGUF rope.freq_base");
+}
+
+std::vector<PixtralTensorSpec> buildPixtralSpecs(ops::PixtralWeights *weights) {
+  constexpr uint32_t w = ops::Pixtral::hidden;
+  constexpr uint32_t ff = ops::Pixtral::intermediate;
+  constexpr uint32_t out = ops::Pixtral::output;
+  std::vector<PixtralTensorSpec> specs;
+  specs.reserve(2 + 30 * 9 + 4);
+  auto add1 = [&](std::string name, uint64_t d0, metal::MetalBuffer *dst) {
+    specs.push_back({std::move(name), d0, 0, {d0, 0, 0, 0}, 1, dst});
+  };
+  auto add2 = [&](std::string name, uint64_t d0, uint64_t d1, metal::MetalBuffer *dst) {
+    specs.push_back({std::move(name), d0 * d1, 0, {d0, d1, 0, 0}, 2, dst});
+  };
+  specs.push_back({"v.patch_embd.weight", uint64_t{w} * 3u * 14u * 14u, 0, {14, 14, 3, w}, 4,
+                   weights ? &weights->patches : nullptr});
+  add1("v.pre_ln.weight", w, weights ? &weights->inputNorm : nullptr);
+  for (size_t i = 0; i < 30; ++i) {
+    const std::string p = "v.blk." + std::to_string(i) + ".";
+    ops::PixtralBlock *blk = weights ? &weights->blocks[i] : nullptr;
+    add1(p + "ln1.weight", w, blk ? &blk->attentionNorm : nullptr);
+    add2(p + "attn_q.weight", w, w, blk ? &blk->q : nullptr);
+    add2(p + "attn_k.weight", w, w, blk ? &blk->k : nullptr);
+    add2(p + "attn_v.weight", w, w, blk ? &blk->v : nullptr);
+    add2(p + "attn_out.weight", w, w, blk ? &blk->out : nullptr);
+    add1(p + "ln2.weight", w, blk ? &blk->ffnNorm : nullptr);
+    add2(p + "ffn_gate.weight", w, ff, blk ? &blk->gate : nullptr);
+    add2(p + "ffn_up.weight", w, ff, blk ? &blk->up : nullptr);
+    add2(p + "ffn_down.weight", ff, w, blk ? &blk->down : nullptr);
+  }
+  add1("mm.input_norm.weight", w, weights ? &weights->mergerNorm : nullptr);
+  add2("mm.patch_merger.weight", w * 4u, w, weights ? &weights->merge : nullptr);
+  add2("mm.1.weight", w, out, weights ? &weights->adaptIn : nullptr);
+  add2("mm.2.weight", out, out, weights ? &weights->adaptOut : nullptr);
+  return specs;
+}
+
+std::vector<const GgufTensor *> validatePixtralTensors(const GgufFile &file,
+                                                       std::vector<PixtralTensorSpec> &specs,
+                                                       uint64_t *totalBytesOut) {
+  checkPixtralGgufMetadata(file);
+  std::vector<const GgufTensor *> tensors;
+  tensors.reserve(specs.size());
+  uint64_t cursor = 0;
+  for (auto &spec : specs) {
+    const GgufTensor &t = file.require(spec.name);
+    if (t.dims.size() != spec.ndims ||
+        !std::equal(t.dims.begin(), t.dims.end(), spec.dims.begin()) ||
+        (t.type != ggml::kBF16 && t.type != ggml::kF32 && t.type != ggml::kF16)) {
+      throw GgufError("unexpected Pixtral GGUF type or shape for " + spec.name);
+    }
+    cursor = alignUp(cursor);
+    spec.offset = cursor;
+    cursor += spec.elems * sizeof(uint16_t);
+    tensors.push_back(&t);
+  }
+  if (totalBytesOut) *totalBytesOut = alignUp(cursor);
+  return tensors;
+}
+} // namespace
 
 namespace {
 bool isCompanionGguf(const std::filesystem::path &p) {
@@ -334,6 +434,36 @@ std::optional<std::filesystem::path> NemoChonkModel::findMtpGgufInDirectory(cons
   return std::nullopt;
 }
 
+std::optional<std::filesystem::path> NemoChonkModel::findVisionGgufInDirectory(const std::filesystem::path &path) {
+  std::error_code ec;
+  const std::filesystem::path baseDir = std::filesystem::is_regular_file(path, ec) ? path.parent_path() : path;
+  for (const auto &dir : {baseDir, baseDir / "vision", baseDir.parent_path() / "vision"}) {
+    if (!std::filesystem::is_directory(dir, ec)) continue;
+    std::vector<std::filesystem::path> found;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (!std::filesystem::is_regular_file(entry.path(), ec) || entry.path().extension() != ".gguf") continue;
+      std::string name = entry.path().filename().string();
+      for (char &c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (name == "mmproj.gguf") return entry.path();
+      if (name.rfind("mmproj", 0) == 0) found.push_back(entry.path());
+    }
+    if (!found.empty()) {
+      std::sort(found.begin(), found.end());
+      return found.front();
+    }
+  }
+  return std::nullopt;
+}
+
+void NemoChonkModel::inspectVisionGguf(const std::filesystem::path &visionDir, SourceContents contents) {
+  const auto path = findVisionGgufInDirectory(visionDir);
+  if (!path) throw std::invalid_argument("missing Pixtral GGUF vision projector in " + visionDir.string());
+  OpenGguf open({*path}, contents);
+  auto specs = buildPixtralSpecs(nullptr);
+  uint64_t totalBytes = 0;
+  static_cast<void>(validatePixtralTensors(open.file(), specs, &totalBytes));
+}
+
 bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept {
   try {
     const auto ggufPaths = findGgufsInDirectory(targetDir);
@@ -391,9 +521,12 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
 }
 
 NemoChonkModel::~NemoChonkModel() {
+  activeImages_.clear();
+  encoder_.reset();
   aneFfn_.reset();
   aneMixer_.reset();
   weightMemory_.reset();
+  visionGguf_.reset();
   openGguf_.reset();
 }
 
@@ -730,6 +863,87 @@ void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufP
   gdpVerifySnaps_.resize(nextGdp);
   dsaStates_.resize(nextDsa);
   loadMtpWeights();
+  loadVisionWeights();
+}
+
+void NemoChonkModel::loadVisionWeights() {
+  encoder_.reset();
+  visionImage_ = {};
+  visionGguf_.reset();
+  if (options_.maxImagePatches == 0u) return;
+
+  const auto visionPath = findVisionGgufInDirectory(modelSourcePath_);
+  if (!visionPath) {
+    throw std::runtime_error("Pixtral vision requested (maxImagePatches=" + std::to_string(options_.maxImagePatches) +
+                             ") but no mmproj GGUF found for " + modelSourcePath_.string());
+  }
+
+  visionGguf_ = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{*visionPath});
+  const GgufFile &vf = visionGguf_->file();
+  ops::PixtralWeights weights;
+  auto specs = buildPixtralSpecs(&weights);
+  uint64_t totalBytes = 0;
+  auto tensors = validatePixtralTensors(vf, specs, &totalBytes);
+
+  struct CopyItem final {
+    uint32_t file = 0;
+    uint32_t type = 0;
+    uint64_t srcOffset = 0;
+    uint64_t srcBytes = 0;
+    uint64_t dstOffset = 0;
+    uint64_t elems = 0;
+    std::string name;
+  };
+  std::vector<CopyItem> items;
+  items.reserve(specs.size());
+  for (size_t i = 0; i < specs.size(); ++i) {
+    const GgufTensor &t = *tensors[i];
+    const uint64_t elemSize = (t.type == ggml::kF32) ? 4u : 2u;
+    items.push_back({t.file, t.type, t.offset, specs[i].elems * elemSize, specs[i].offset, specs[i].elems,
+                     specs[i].name});
+  }
+
+  const GgufFile *vfPtr = &vf;
+  visionImage_ = weightMemory_->storage().loadBuffer(
+      "NemoChonk Pixtral weights", totalBytes,
+      [vfPtr, items = std::move(items)](std::span<uint8_t> dst, const metal::MetalBuffer &) {
+        std::memset(dst.data(), 0, dst.size());
+        std::vector<uint8_t> raw;
+        for (const CopyItem &item : items) {
+          uint16_t *dst16 = reinterpret_cast<uint16_t *>(dst.data() + item.dstOffset);
+          raw.resize(item.srcBytes);
+          vfPtr->source(item.file).readData(item.srcOffset, raw);
+          if (item.type == ggml::kBF16) {
+            std::memcpy(dst16, raw.data(), item.elems * sizeof(uint16_t));
+          } else if (item.type == ggml::kF32) {
+            for (uint64_t j = 0; j < item.elems; ++j) {
+              uint32_t bits = 0;
+              std::memcpy(&bits, raw.data() + j * 4u, sizeof(bits));
+              const float v = std::bit_cast<float>(bits);
+              if (!std::isfinite(v)) throw GgufError("non-finite value in Pixtral tensor " + item.name);
+              dst16[j] = roundBfloat16(v);
+            }
+          } else if (item.type == ggml::kF16) {
+            for (uint64_t j = 0; j < item.elems; ++j) {
+              uint16_t bits = 0;
+              std::memcpy(&bits, raw.data() + j * 2u, sizeof(bits));
+              const float v = widenFloat16(bits);
+              if (!std::isfinite(v)) throw GgufError("non-finite value in Pixtral tensor " + item.name);
+              dst16[j] = roundBfloat16(v);
+            }
+          }
+        }
+      });
+
+  for (const auto &spec : specs) {
+    *spec.target = visionImage_.view(spec.offset, spec.elems * sizeof(uint16_t));
+  }
+  encoder_ = std::make_unique<ops::Pixtral>(backend_, std::move(weights), options_.maxImagePatches);
+  weightBytes_ += visionImage_.allocatedBytes();
+  std::fprintf(stderr, "NemoChonk Pixtral vision active: %s (%.1f MiB, arena %.1f MiB)\n",
+               visionPath->filename().c_str(),
+               static_cast<double>(visionImage_.allocatedBytes()) / (1024.0 * 1024.0),
+               static_cast<double>(encoder_->arenaBytes()) / (1024.0 * 1024.0));
 }
 
 void NemoChonkModel::loadMtpWeights() {
@@ -1173,6 +1387,7 @@ void NemoChonkModel::addShortcutMoeWeights(metal::CommandGraph &graph, const met
 }
 
 void NemoChonkModel::reset() {
+  dropImages();
   for (GdpState &s : gdpStates_) {
     std::memset(s.convState.contents(), 0, s.convState.sizeBytes());
     std::memset(s.ssmState.contents(), 0, s.ssmState.sizeBytes());
@@ -1185,6 +1400,47 @@ void NemoChonkModel::reset() {
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   position_ = 0;
   pendingVerifyRows_ = 0;
+}
+
+void NemoChonkModel::dropImages() noexcept { activeImages_.clear(); }
+
+void NemoChonkModel::prepareImages(const ::splash::ModelRequest &request) {
+  if (request.images.empty()) return;
+  const uint64_t rowBytes = uint64_t{config_.hidden} * sizeof(uint16_t);
+  auto pixels = request.imagePixels;
+  for (const auto &image : request.images) {
+    const uint64_t bytes = image.pixelBytes(imagePatchPixels);
+    const uint32_t width = image.gridWidth / 2u;
+    const uint32_t height = image.gridHeight / 2u;
+    if (uint64_t{image.offset} + image.tokens + height <= request.restoredTokens) {
+      if (!image.pixelsOmitted) {
+        if (pixels.size() < bytes) throw std::invalid_argument("invalid Pixtral image span");
+        pixels = pixels.subspan(bytes);
+      }
+      continue;
+    }
+    if (!encoder_ || image.pixelsOmitted || pixels.size() < bytes ||
+        uint64_t{image.offset} + image.tokens + height > request.prompt.size()) {
+      throw std::invalid_argument("invalid Pixtral image span");
+    }
+    const auto input = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "Pixtral image");
+    std::memcpy(input.contents(), pixels.data(), bytes);
+    pixels = pixels.subspan(bytes);
+    const auto output =
+        backend_.allocateBuffer(uint64_t{image.tokens} * rowBytes, metal::BufferStorage::Shared, "image embeddings");
+    metal::CommandGraph graph;
+    encoder_->encode(graph, image.grid(), input, output);
+    static_cast<void>(backend_.submitCommandAsync(graph.dispatches()).wait());
+    for (uint32_t y = 0; y < height; ++y) {
+      const uint32_t start = image.offset + y * (width + 1u);
+      const auto row = request.prompt.subspan(start, width);
+      if (!std::ranges::all_of(row, [](uint32_t id) { return id == 10u; }) ||
+          request.prompt[start + width] != (y + 1u == height ? 13u : 12u)) {
+        throw std::invalid_argument("invalid Pixtral image markers");
+      }
+      activeImages_.push_back({start, width, output.view(uint64_t{y} * width * rowBytes, uint64_t{width} * rowBytes)});
+    }
+  }
 }
 
 uint64_t NemoChonkModel::stateSnapshotBytes() const noexcept {
@@ -1388,8 +1644,20 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
   const uint32_t kvLen = position_ + rows;
   const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
 
-  // 1. Token embeddings -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
+  // 1. Token embeddings -> optional Pixtral image patch replacement -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
   ops::Embedding::add(graph, tokensBuf_, tokenEmbd_, subUpdate_, rows);
+  if (!activeImages_.empty()) {
+    const uint64_t rowBytes = uint64_t{H} * sizeof(uint16_t);
+    for (const ActiveImage &img : activeImages_) {
+      const uint32_t begin = std::max(position_, img.offset);
+      const uint32_t end = std::min(position_ + rows, img.offset + img.count);
+      if (begin < end) {
+        ops::Pixtral::copyRows(graph, img.embeddings.view(uint64_t{begin - img.offset} * rowBytes,
+                                                          uint64_t{end - begin} * rowBytes),
+                               subUpdate_, begin - position_, end - begin);
+      }
+    }
+  }
   {
     const LayerWeights &l0 = layers_[0];
     ops::resident::addWideInitReadRms(graph, subUpdate_, streams_, l0.hcAttnRead, l0.attnNorm, normOut_,

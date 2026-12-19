@@ -27,7 +27,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import FLINT, INKLING2, QWEN, TEKKEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.images import INKLING_IMAGES, PIXTRAL_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -211,7 +211,9 @@ FAMILIES = (
         None,
         TEKKEN,
         SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
-        vision=False,
+        image_format=PIXTRAL_IMAGES,
+        projectors=("BF16", "F16"),
+        text_fallback=True,
     ),
 )
 
@@ -243,7 +245,7 @@ def option_report(engine_facts):
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
-        if option.available() and option.needs is not None
+        if option.needs is not None
     } | LAUNCHER_NEEDS
     report = {}
     for family in FAMILIES:

@@ -142,6 +142,7 @@ struct ResidentDecoder::Sequence final {
         ignoreEos((request.flags & RequestIgnoreEndOfSequence) != 0),
         tools(std::ranges::find(request.prompt, kTools) != request.prompt.end()),
         thinking(!request.prompt.empty() && request.prompt.back() == kThink),
+        images(!request.images.empty()),
         scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
     if (request.thinkingBudget) budget = *request.thinkingBudget;
     lookup.append(request.prompt);
@@ -153,6 +154,7 @@ struct ResidentDecoder::Sequence final {
   bool ignoreEos = false;
   bool tools = false;
   bool thinking = false;
+  bool images = false;
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0;
   uint32_t limit = 0;
@@ -327,11 +329,13 @@ struct ResidentDecoder::Sequence final {
 };
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 bool aneEnabled, bool kvFp8)
+                                 bool aneEnabled, bool kvFp8, uint32_t maxImagePatches)
     : pages_(NemoChonkModel::pageCount(context)),
       kvFormat_(kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16),
-      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, kvFormat_)),
-      statePool_(std::make_shared<StatePool>(backend, model_.stateSnapshotBytes())) {}
+      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, kvFormat_, maxImagePatches)),
+      statePool_(std::make_shared<StatePool>(backend, model_.stateSnapshotBytes())) {
+  telemetry_.visionArenaBytes = model_.visionArenaBytes();
+}
 
 ResidentDecoder::~ResidentDecoder() = default;
 
@@ -394,6 +398,7 @@ StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
 
 void ResidentDecoder::suspend(uint64_t id) {
   if (active_ != id) throw std::logic_error("unknown resident sequence");
+  model_.dropImages();
   active_.reset();
 }
 
@@ -402,6 +407,7 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   auto &sequence = *sequences_.at(request.id);
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
+  sequence.images = !request.images.empty();
   sequence.gpuArgmaxValid = false;
   sequence.pendingToken.reset();
   sequence.mtpAcceptEma = 0.55;
@@ -414,13 +420,19 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   if (request.prompt.size() > sequence.lookup.tokens().size()) {
     sequence.lookup.append(request.prompt.subspan(sequence.lookup.tokens().size()));
   }
+  model_.dropImages();
   model_.reset();
+  model_.prepareImages(request);
+  telemetry_.imageEncodes += static_cast<uint64_t>(request.images.size());
   active_ = request.id;
   return {.lane = 0};
 }
 
 void ResidentDecoder::end(uint64_t id) {
-  if (active_ == id) active_.reset();
+  if (active_ == id) {
+    model_.dropImages();
+    active_.reset();
+  }
   sequences_.erase(id);
 }
 
@@ -567,7 +579,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       const uint32_t availAfterAnchor = (maxEndPos > curPos + 1u) ? (maxEndPos - curPos - 1u) : 0u;
       const uint32_t remGenAfterAnchor = s.limit - s.generated;
       const bool canSpeculate =
-          !s.constrained && s.scoreTokens.empty() && !s.budgetNear(1u) && remGenAfterAnchor >= 2u;
+          !s.constrained && !s.images && s.scoreTokens.empty() && !s.budgetNear(1u) && remGenAfterAnchor >= 2u;
       uint32_t maxProps = 0u;
       if (canSpeculate && availAfterAnchor >= 2u && s.lookup.match().length >= 6u) {
         maxProps = std::min({7u, remGenAfterAnchor - 1u, availAfterAnchor});
