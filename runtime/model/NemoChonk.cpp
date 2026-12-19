@@ -220,8 +220,8 @@ private:
   WeightImages storage_;
 };
 
-// 64 reusable GDP composite state snapshots (~30.19 MiB each) + 1 staging slot reserved for prefix cache.
-constexpr uint64_t kStatePoolReserveBytes = 65ULL * 32ULL * (24ULL * 64ULL * 128ULL * 4ULL + 3ULL * 16896ULL * 4ULL);
+// 32 reusable GDP composite state snapshots (~30.19 MiB each) + 1 staging slot reserved for prefix cache.
+constexpr uint64_t kStatePoolReserveBytes = 33ULL * 32ULL * (24ULL * 64ULL * 128ULL * 4ULL + 3ULL * 16896ULL * 4ULL);
 
 uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoKvFormat format,
                                        bool hasVision) noexcept {

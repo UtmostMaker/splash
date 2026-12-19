@@ -63,7 +63,7 @@ public:
 } // namespace
 
 struct ResidentDecoder::StatePool final {
-  static constexpr uint32_t kSlots = 64;
+  static constexpr uint32_t kSlots = 32;
 
   StatePool(metal::MetalBackend &backend, uint64_t slotBytes) : slotBytes(slotBytes) {
     buffers.reserve(kSlots);

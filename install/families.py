@@ -210,7 +210,7 @@ FAMILIES = (
         "NemoChonk-Nano-95B-A7B",
         None,
         TEKKEN,
-        SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
+        SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0),
         image_format=PIXTRAL_IMAGES,
         projectors=("BF16", "F16"),
         text_fallback=True,
