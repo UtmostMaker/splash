@@ -4,7 +4,7 @@
 //   nemochonk-benchmark METALLIB GGUF_PATH
 //     [--parity REF_JSON]
 //     [--bench PROMPTS_JSON] [--repeats N] [--n-predict N] [--out OUT_JSON]
-//     [--profile] [--chunk N] [--max-seq N] [--int8]
+//     [--lanes2-test] [--profile] [--chunk N] [--max-seq N] [--int8]
 
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
@@ -13,11 +13,13 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -337,6 +339,185 @@ void runBenchmark(NemoChonkModel &model, const std::string &promptsPath, uint32_
   }
 }
 
+// Keep the one-lane model and two-lane model disjoint in time, including their weights.
+void runLanesTest(metal::MetalBackend &backend, const std::string &path, NemoChonkOptions opts, uint32_t steps) {
+  constexpr uint32_t pageSize = kv::kPageTokens;
+  struct Reference {
+    std::vector<uint32_t> prompt, tokens, pages;
+    std::vector<float> logits;
+    std::vector<uint8_t> state;
+    std::vector<std::byte> kv;
+  };
+  std::array<Reference, 2> refs;
+  const auto check = [](bool ok, const char *what, uint32_t lane, uint32_t step) {
+    if (!ok) throw std::runtime_error(std::string(what) + " lane " + std::to_string(lane) +
+                                      " step " + std::to_string(step));
+  };
+  if (steps < 8 || steps > opts.maxSeqLen || opts.maxChunkRows < NEMO_MAX_VERIFY_ROWS)
+    throw std::invalid_argument("lanes2-test needs at least 8 decode steps and 8 chunk rows");
+  uint32_t nextPage = 0;
+  for (uint32_t lane : {0u, 1u}) {
+    auto &ref = refs[lane];
+    ref.prompt.resize(lane ? 2046u : 30u);
+    for (uint32_t j = 0; j < ref.prompt.size(); ++j)
+      ref.prompt[j] = 1100u + (j * 7919u + 71u * lane) % 6000u;
+    ref.pages.resize((ref.prompt.size() + steps + pageSize - 1) / pageSize);
+    std::iota(ref.pages.begin(), ref.pages.end(), nextPage);
+    nextPage += static_cast<uint32_t>(ref.pages.size());
+    std::reverse(ref.pages.begin(), ref.pages.end());
+  }
+  if (nextPage > NemoChonkModel::pageCount(opts.maxSeqLen) || refs[1].prompt.size() + steps > opts.maxSeqLen)
+    throw std::invalid_argument("increase --max-seq to fit both prompts and outputs");
+
+  double scalarSeconds = 0;
+  {
+    opts.lanes = 1;
+    NemoChonkModel model(backend, path, opts);
+    if (!model.hasMtp()) throw std::runtime_error("lanes2-test requires the MTP companion");
+    for (auto &ref : refs) {
+      model.reset();
+      for (uint32_t j = 0; j < ref.pages.size(); ++j) model.clearPage(j);
+      model.prefill(ref.prompt);
+      ref.tokens.push_back(model.argmaxToken());
+      ref.logits.resize(size_t{steps} * model.config().vocab);
+      for (uint32_t j = 0; j < steps; ++j) {
+        const auto start = Clock::now();
+        model.decode(ref.tokens.back());
+        const auto token = model.argmaxToken();
+        scalarSeconds += std::chrono::duration<double>(Clock::now() - start).count();
+        if (token == UINT32_MAX) throw std::runtime_error("nonfinite scalar logits");
+        ref.tokens.push_back(token);
+        std::memcpy(ref.logits.data() + size_t{j} * model.config().vocab, model.logits().data(),
+                    model.logits().size_bytes());
+      }
+      ref.state.resize(model.stateSnapshotBytes());
+      model.captureState(ref.state);
+      const size_t bytes = model.kvPageBytes();
+      ref.kv.resize(bytes * ref.pages.size());
+      for (uint32_t j = 0; j < ref.pages.size(); ++j)
+        model.readPage(j, std::span(ref.kv).subspan(j * bytes, bytes));
+    }
+  }
+
+  opts.lanes = 2;
+  NemoChonkModel model(backend, path, opts);
+  if (!model.hasMtp()) throw std::runtime_error("MTP missing on paired load");
+  const auto snapshot = [&](uint32_t lane) {
+    std::vector<uint8_t> data(model.stateSnapshotBytes());
+    model.captureState(data, lane);
+    return data;
+  };
+  std::printf("lanes=1 %.2f tok/s (two independent prompts)\n", 2.0 * steps / scalarSeconds);
+  for (bool speculate : {false, true}) {
+    for (uint32_t lane : {0u, 1u}) {
+      auto &ref = refs[lane];
+      model.reset(lane);
+      for (uint32_t page : ref.pages) model.clearPage(page);
+      std::span<const uint32_t> src(ref.prompt);
+      while (!src.empty()) {
+        auto chunk = src.first(std::min<size_t>(src.size(), opts.maxChunkRows));
+        auto cmd = model.submitChunk(chunk, chunk.size() == src.size(), ref.pages, {}, NEMO_ALLOW_ALL, lane);
+        (void)model.finishChunk(cmd);
+        src = src.subspan(chunk.size());
+      }
+      check(model.argmaxToken() == ref.tokens.front(), "prefill", lane, 0);
+    }
+    std::array<uint32_t, 2> done{};
+    double seconds = 0;
+    uint32_t drafted = 0, accepted = 0;
+    for (uint32_t cycle = 0; done[0] < steps || done[1] < steps; ++cycle) {
+      std::array<NemoDecodeLane, 2> batch{};
+      std::array<std::array<uint32_t, 4>, 2> inputs{};
+      uint32_t width = 0;
+      const bool both = done[0] < steps && done[1] < steps;
+      for (uint32_t i : {0u, 1u}) {
+        const uint32_t lane = i ^ (cycle & 1u);
+        if (done[lane] == steps) continue;
+        const auto &ref = refs[lane];
+        auto &in = inputs[lane];
+        in[0] = ref.tokens[done[lane]];
+        uint32_t supplied = 1, depth = 0;
+        if (speculate && cycle == 1 && lane == 0) {
+          depth = 2;
+        } else if (speculate && cycle <= 2) {
+          // Discard 4+4 and mixed MTP/lookup, then force rejection at 0 versus two accepts.
+          supplied = cycle == 2 ? 3 : 4;
+          std::copy_n(ref.tokens.begin(), supplied, in.begin());
+          if (!lane) in[1] = (in[1] + 1) % model.config().vocab;
+        } else if (speculate && both) {
+          depth = std::min(steps - done[lane] - 1, lane == (cycle & 1u) ? 1u : 2u);
+        }
+        batch[width++] = {lane, {in.data(), supplied}, ref.pages, NEMO_ALLOW_ALL, depth};
+      }
+      std::array<std::vector<uint8_t>, 2> before;
+      const bool discard = speculate && cycle < 2;
+      if (discard) before = {snapshot(0), snapshot(1)};
+      const auto start = Clock::now();
+      auto cmd = model.submitDecode({batch.data(), width});
+      const bool verify = cmd.verify;
+      if (verify) model.finishVerify(cmd);
+      else (void)model.finishChunk(cmd);
+      if (discard) {
+        check(verify && cmd.rows == (cycle ? 7u : 8u), "packed rows", 0, cycle);
+        for (uint32_t lane : {0u, 1u}) {
+          model.commitVerify(0, lane);
+          check(snapshot(lane) == before[lane] && model.length(lane) == refs[lane].prompt.size(),
+                "rollback", lane, cycle);
+        }
+        continue;
+      }
+      for (uint32_t i = 0; i < width; ++i) {
+        const auto &r = cmd.ranges[i];
+        const auto lane = r.lane;
+        const auto &ref = refs[lane];
+        uint32_t keep = 1;
+        while (keep < r.count && model.argmaxTokenAt(r.offset + keep - 1) == model.draftedToken(keep - 1, lane))
+          ++keep;
+        if (speculate && cycle == 2) {
+          check(keep == (lane ? 3u : 1u), "divergence", lane, cycle);
+          std::vector<uint8_t> boundary(model.stateSnapshotBytes());
+          model.captureVerifySlot(keep - 1, boundary, lane);
+          model.commitVerify(keep, lane);
+          check(boundary == snapshot(lane), "verification snapshot", lane, cycle);
+        } else if (verify) {
+          model.commitVerify(keep, lane);
+        }
+        if (batch[i].mtpDepth) {
+          drafted += r.count - 1;
+          accepted += keep - 1;
+        }
+        for (uint32_t j = 0; j < keep; ++j)
+          check(model.argmaxTokenAt(r.offset + j) == ref.tokens[done[lane] + j + 1], "greedy", lane, done[lane] + j);
+        done[lane] += keep;
+        check(model.length(lane) == ref.prompt.size() + done[lane], "position", lane, cycle);
+      }
+      if (!speculate || cycle > 2) seconds += std::chrono::duration<double>(Clock::now() - start).count();
+      for (uint32_t i = 0; i < width; ++i) {
+        const auto &r = cmd.ranges[i];
+        const auto &ref = refs[r.lane];
+        const uint32_t first = r.position - static_cast<uint32_t>(ref.prompt.size());
+        for (uint32_t j = first; j < done[r.lane]; ++j) {
+          const auto got = model.logitsAt(r.offset + j - first);
+          check(!std::memcmp(got.data(), ref.logits.data() + size_t{j} * got.size(), got.size_bytes()),
+                "logit bits", r.lane, j);
+        }
+      }
+    }
+    for (uint32_t lane : {0u, 1u}) {
+      const auto &ref = refs[lane];
+      check(snapshot(lane) == ref.state, "GDP or readout bits", lane, steps);
+      std::vector<std::byte> page(model.kvPageBytes());
+      for (size_t j = 0; j < ref.pages.size(); ++j) {
+        model.readPage(ref.pages[j], page);
+        check(!std::memcmp(page.data(), ref.kv.data() + j * page.size(), page.size()), "DSA or MTP KV bits", lane, j);
+      }
+    }
+    check(!speculate || drafted, "missing MTP verification", 0, 0);
+    std::printf("PASS lanes=2 %s combined %.2f tok/s, MTP accepted %u/%u\n",
+                speculate ? "speculative" : "plain", (2.0 * steps - (speculate ? 4 : 0)) / seconds, accepted, drafted);
+  }
+}
+
 bool runVerifyTest(NemoChonkModel &model) {
   std::printf("\n=== VERIFY TRANSACTIONAL TEST (GDP + DSA + Argmax parity & timing) ===\n");
   bool allOk = true;
@@ -615,7 +796,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::fprintf(stderr, "usage: %s METALLIB GGUF_PATH [--parity REF] [--bench PROMPTS] "
-                             "[--repeats N] [--n-predict N] [--out JSON] [--profile] [--chunk N] [--int8]\n",
+                             "[--repeats N] [--n-predict N] [--out JSON] [--lanes2-test] [--profile] [--chunk N] [--int8]\n",
                      argv[0]);
         return 2;
       }
@@ -626,6 +807,7 @@ int main(int argc, char **argv) {
       uint32_t nPredict = 128;
       bool doProfile = false;
       bool doVerifyTest = false;
+      bool lanesTest = false;
       bool doMtpBench = false;
       NemoChonkOptions opts{};
 
@@ -666,6 +848,7 @@ int main(int argc, char **argv) {
         else if (arg == "--ane-min-rows" && i + 1 < argc)
           opts.aneMinRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--profile") doProfile = true;
+        else if (arg == "--lanes2-test") lanesTest = true;
         else if (arg == "--verify-test") doVerifyTest = true;
         else if (arg == "--mtp-bench") doMtpBench = true;
         else if (arg == "--mtp-prompts" && i + 1 < argc) mtpPromptsPath = argv[++i];
@@ -680,6 +863,10 @@ int main(int argc, char **argv) {
       std::printf("Device: %s (Apple%u, %u cores)\n", caps.deviceName.c_str(),
                   caps.appleGpuFamily, caps.plannedGpuCores());
 
+      if (lanesTest) {
+        runLanesTest(backend, ggufPath, opts, nPredict);
+        return 0;
+      }
       const auto tLoad = Clock::now();
       NemoChonkModel model(backend, ggufPath, opts);
       const double loadS = std::chrono::duration<double>(Clock::now() - tLoad).count();

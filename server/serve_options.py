@@ -394,6 +394,14 @@ def parse_queue_size(value):
     return size
 
 
+class ConcurrentRequests(argparse.Action):
+    """Preserve an explicit 4 through the launcher until the target is known."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.explicit_concurrency = True
+
+
 def parse_concurrent_requests(value):
     try:
         requests = int(value)
@@ -1171,15 +1179,15 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             type=parse_concurrent_requests,
+            action=ConcurrentRequests,
             default=DEFAULT_CONCURRENT_REQUESTS,
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
-            f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
-            "together, each a little slower, and take memory for their "
-            "states and arenas: where that streams more of the weights or "
-            "leaves less context than four would, the start logs both, and "
-            "/status reports four's context (default: "
-            f"{DEFAULT_CONCURRENT_REQUESTS})",
+            f"{MAX_CONCURRENT_REQUESTS} (default {DEFAULT_CONCURRENT_REQUESTS}). "
+            "Resident targets accept 1 or 2 (default 2). More requests "
+            "share the GPU and use more memory for their states. If this "
+            "reduces context or streams more weights than four requests, "
+            "startup logs both and /status reports the context for four.",
         ),
         engine=EngineArgument("--max-concurrent-requests"),
     ),
@@ -1445,10 +1453,11 @@ def check_serve_arguments(parser, args):
         )
 
 
-# The single-lane resident target loads its weights as stored and keeps
+RESIDENT_MAX_LANES = 2
+
+# The resident target loads its weights as stored and keeps
 # all KV in memory. None means the option has no effect on this layout.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
-    "--max-concurrent-requests": 1,
     "--expert-memory": "off",
 
     "--activations": "bf16",
@@ -1471,7 +1480,10 @@ def serve_argv(args):
     argv = []
     for option in SERVE_OPTIONS:
         value = getattr(args, option.dest)
-        if not option.available() or option.secret or value == option.default():
+        explicit = option.flag == "--max-concurrent-requests" and getattr(
+            args, "explicit_concurrency", False
+        )
+        if not option.available() or option.secret or (value == option.default() and not explicit):
             continue
         if option.options.get("action") == "store_true":
             argv.append(option.flag)

@@ -9,6 +9,23 @@
 
 namespace splash::ops::resident {
 
+void addBatchColumns(metal::CommandGraph &graph, const Linear &decode, const metal::MetalBuffer &input,
+                     const Projection &proj, const metal::MetalBuffer &output, const LinearScratch &scratch,
+                     uint32_t rows) {
+  // Match scalar K partitions and accumulation order even for 3..8 rows.
+  const auto scalar = decode.plan(proj, 1);
+  const auto &segments = proj.blocks().segments;
+  if (segments.size() != 1 || scalar.configuration().tile != LinearTile::GgufColumn)
+    throw std::logic_error("unexpected resident projection layout");
+  const auto &s = segments.front();
+  const uint32_t splits = scalar.configuration().splits;
+  graph.add(kernelInstance("gguf_column_batch", proj.destination),
+            {input, s.plane0, s.plane1Slot(), s.meta, output, scratch.partials, scratch.counters},
+            GgufColumnParams{rows, proj.inputSize, proj.outputSize, s.columnOffset, s.formatId, splits},
+            {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  graph.specialize(std::array{s.formatId, s.formatId, s.formatId});
+}
+
 void addWideInitReadRms(metal::CommandGraph &graph, const metal::MetalBuffer &embed, const metal::MetalBuffer &streams,
                         const metal::MetalBuffer &readW, const metal::MetalBuffer &normW,
                         const metal::MetalBuffer &normOut, const metal::MetalBuffer &shortcutReadW,
@@ -103,8 +120,8 @@ void addMtpPairNorm(metal::CommandGraph &graph, const metal::MetalBuffer &emb, c
 }
 
 void addArgmaxFinish(metal::CommandGraph &graph, const metal::MetalBuffer &partials, const metal::MetalBuffer &outToken,
-                     uint32_t vocab, uint32_t row, uint32_t groups) {
-  graph.add("nemo_argmax_finish", {partials, outToken}, NemoArgmaxFinishParams{vocab, row, groups}, {1, 1, 1},
+                     const metal::MetalBuffer &nextTokens, const NemoArgmaxFinishParams &params) {
+  graph.add("nemo_argmax_finish", {partials, outToken, nextTokens}, params, {1, 1, 1},
             {32, 1, 1});
 }
 
@@ -126,12 +143,12 @@ void addDsaIndexerTopkDispatches(metal::CommandGraph &graph, const metal::MetalB
     const uint32_t groups = std::clamp((maxN + 1023u) / 1024u, 1u, 64u);
     for (uint32_t pass = 0; pass < 3u; ++pass) {
       const NemoDsaTopkPassParams tp{params.first_pos, params.top_k, groups, pass,
-                                     params.q_rows, params.score_stride, kTopkScratchWords, params.min_pos};
+                                     params.q_rows, params.score_stride, kTopkScratchWords, params.min_pos, params.row_offset};
       graph.add("nemo_dsa_topk_decode_hist", {scores, topkScratch}, tp, {groups, params.q_rows, 1}, {256, 1, 1});
       graph.add("nemo_dsa_topk_decode_step", {topkScratch}, tp, {1, params.q_rows, 1}, {256, 1, 1});
     }
     const NemoDsaTopkPassParams gp{params.first_pos, params.top_k, groups, 0u,
-                                   params.q_rows, params.score_stride, kTopkScratchWords, params.min_pos};
+                                   params.q_rows, params.score_stride, kTopkScratchWords, params.min_pos, params.row_offset};
     graph.add("nemo_dsa_topk_decode_count", {scores, topkScratch}, gp, {groups, params.q_rows, 1}, {256, 1, 1});
     graph.add("nemo_dsa_topk_decode_scatter", {scores, topkScratch, topk}, gp, {groups, params.q_rows, 1}, {256, 1, 1});
   } else {
@@ -241,7 +258,7 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
                       const ExpertChunks &chunks, const metal::MetalBuffer &routedNorm,
                       const metal::MetalBuffer &normedOut, uint32_t rows, uint32_t tileRows, uint32_t maxTiles,
                       uint32_t latentDim, uint32_t expertFfn, uint32_t experts, uint32_t expertsPerToken,
-                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe) {
+                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe, bool packed) {
   const uint32_t upCols = expertFfn / GGUF_TILE_COLUMNS;
   const uint32_t dnCols = latentDim / GGUF_TILE_COLUMNS;
 
@@ -249,7 +266,8 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
             {latent, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, scratch.groupedInput},
             MoeGatherParams{latentDim, expertsPerToken}, {maxTiles, latentDim / 256, 1}, {256, 1, 1});
 
-  const std::string prefix = (useMmaMoe ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") + std::to_string(tileRows);
+  const std::string prefix = (useMmaMoe ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") + std::to_string(tileRows) +
+                             (packed && rows > GGUF_COLUMN_ROWS ? "_batch" : "");
   const std::array<uint32_t, 2> upFmts{upFmt, upFmt};
   const std::array<uint32_t, 2> dnFmts{dnFmt, dnFmt};
 

@@ -144,7 +144,7 @@ template <ushort Rows, class Body> inline void moe_mma_live_rows(uint rows, Body
 
 // The down pass: projection 2 of the tiles' experts over the intermediate into bf16 outputs. Threadgroup (x, y)
 // computes 64 columns of tile y of the pass's range, two simdgroups of 32 columns each.
-template <ushort Rows, uint Shared>
+template <ushort Rows, uint Shared, ushort ColumnRows = GGUF_COLUMN_ROWS>
 kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                      device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                                      device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
@@ -174,22 +174,22 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
   // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
   // staged MMA.
-  if (kMmaMoeColumnTiles && moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
-    float sums[GGUF_COLUMN_ROWS];
-    column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
+  if (kMmaMoeColumnTiles && (ColumnRows == 8 || moe_column_tile(tiles, t)) && s.format == FmtQ20::Id) {
+    float sums[ColumnRows];
+    column_dot<FmtQ20, ColumnRows>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
                                              p.input_size / 32, tl, sums);
     for (uint row = 0; row < tile.rows; ++row)
       output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
     return;
   }
-  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
+  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && (ColumnRows == 8 || moe_column_tile(tiles, t)) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
     // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's and IQ4_NL's
     // pair tables, which every thread fills first.
-    float sums[GGUF_COLUMN_ROWS];
+    float sums[ColumnRows];
     moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
       quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
-      column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
+      column_dot_rows_independent<decltype(f), ColumnRows, true>([&](uint r) { return x + ulong(r) * p.input_size; },
                                                            tile.rows, p.input_size, s.w0, s.w1, s.meta,
                                                            origin + simd_lane, 0, p.input_size / 32, tl, sums);
     });
@@ -227,6 +227,7 @@ template [[host_name("moe_expert_gguf_mma_m8_down_s2")]] kernel MoeExpertGgufMma
 template [[host_name("moe_expert_gguf_mma_m32_down_s2")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 2>;
 
 template [[host_name("moe_expert_gguf_mma_m8_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0>;
+template [[host_name("moe_expert_gguf_mma_m8_batch_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0, 8>;
 template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0>;
 
 inline bfloat nemo_clamped_relu2(float v) {
@@ -237,7 +238,7 @@ inline bfloat nemo_clamped_relu2(float v) {
 
 // Single-projection up pass with tanh-clamped squared ReLU (scale=16) for NemoChonk MoE.
 // Uses the same 64-column MMA / column-tile dispatch as moe_expert_gguf_mma_down (projection 1).
-template <ushort Rows, uint Shared>
+template <ushort Rows, uint Shared, ushort ColumnRows = GGUF_COLUMN_ROWS>
 kernel void moe_expert_gguf_mma_up_relu2(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                          device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                                          device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
@@ -259,12 +260,12 @@ kernel void moe_expert_gguf_mma_up_relu2(device bfloat *input [[buffer(0)]], dev
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
   const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + simd_lane;
-  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
+  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && (ColumnRows == 8 || moe_column_tile(tiles, t)) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
-    float sums[GGUF_COLUMN_ROWS];
+    float sums[ColumnRows];
     moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
       quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
-      column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
+      column_dot_rows_independent<decltype(f), ColumnRows, true>([&](uint r) { return x + ulong(r) * p.input_size; },
                                                            tile.rows, p.input_size, s.w0, s.w1, s.meta,
                                                            origin + simd_lane, 0, p.input_size / 32, tl, sums);
     });
@@ -290,6 +291,7 @@ kernel void moe_expert_gguf_mma_up_relu2(device bfloat *input [[buffer(0)]], dev
   });
 }
 template [[host_name("moe_expert_gguf_mma_m8_up_relu2_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<8, 0>;
+template [[host_name("moe_expert_gguf_mma_m8_batch_up_relu2_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<8, 0, 8>;
 template [[host_name("moe_expert_gguf_mma_m32_up_relu2_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<32, 0>;
 
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),

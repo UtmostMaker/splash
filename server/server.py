@@ -1544,6 +1544,12 @@ class OptionError(Exception):
 
 def _resident_options(args):
     """Match the fixed layout of the resident target before spawning it."""
+    if args.max_concurrent_requests == serve_options.DEFAULT_CONCURRENT_REQUESTS and not getattr(
+        args, "explicit_concurrency", False
+    ):
+        args.max_concurrent_requests = serve_options.RESIDENT_MAX_LANES
+    if not 1 <= args.max_concurrent_requests <= serve_options.RESIDENT_MAX_LANES:
+        raise OptionError("This model supports --max-concurrent-requests 1 or 2")
     if args.kv_format == "int8":
         args.kv_format = "bf16"
     elif args.kv_format not in ("bf16", "fp8"):

@@ -16,6 +16,10 @@ namespace splash::ops {
 // ReLU^2, and parallel argmax).
 namespace resident {
 
+void addBatchColumns(metal::CommandGraph &graph, const Linear &decode, const metal::MetalBuffer &input,
+                     const Projection &proj, const metal::MetalBuffer &output, const LinearScratch &scratch,
+                     uint32_t rows);
+
 void addWideInitReadRms(metal::CommandGraph &graph, const metal::MetalBuffer &embed, const metal::MetalBuffer &streams,
                         const metal::MetalBuffer &readW, const metal::MetalBuffer &normW,
                         const metal::MetalBuffer &normOut, const metal::MetalBuffer &shortcutReadW,
@@ -72,7 +76,7 @@ void addMtpPairNorm(metal::CommandGraph &graph, const metal::MetalBuffer &emb, c
                     const NemoNormParams &params);
 
 void addArgmaxFinish(metal::CommandGraph &graph, const metal::MetalBuffer &partials, const metal::MetalBuffer &outToken,
-                     uint32_t vocab, uint32_t row, uint32_t groups);
+                     const metal::MetalBuffer &nextTokens, const NemoArgmaxFinishParams &params);
 
 void addPackMtpCache(metal::CommandGraph &graph, const metal::MetalBuffer &srcTokens, const metal::MetalBuffer &readouts,
                      const metal::MetalBuffer &prevReadout, const metal::MetalBuffer &dstTokens,
@@ -130,7 +134,7 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
                       const ExpertChunks &chunks, const metal::MetalBuffer &routedNorm,
                       const metal::MetalBuffer &normedOut, uint32_t rows, uint32_t tileRows, uint32_t maxTiles,
                       uint32_t latentDim, uint32_t expertFfn, uint32_t experts, uint32_t expertsPerToken,
-                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe);
+                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe, bool packed);
 
 void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
                   uint32_t vocab, uint32_t allowMask, uint32_t groups);

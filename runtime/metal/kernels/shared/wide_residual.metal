@@ -577,7 +577,8 @@ kernel void nemo_mtp_pair_norm(device const bfloat *emb [[buffer(0)]],
 // Grid: (1, 1, 1), TG: (32, 1, 1).
 kernel void nemo_argmax_finish(device const NemoArgmaxPartial *partials [[buffer(0)]],
                                device uint *out_token [[buffer(1)]],
-                               constant NemoArgmaxFinishParams &p [[buffer(2)]],
+                               device uint *next_tokens [[buffer(2)]],
+                               constant NemoArgmaxFinishParams &p [[buffer(3)]],
                                uint tid [[thread_index_in_threadgroup]]) {
   device const NemoArgmaxPartial *row_p = partials + ulong(p.row) * p.groups;
   float best_v = -INFINITY;
@@ -597,7 +598,9 @@ kernel void nemo_argmax_finish(device const NemoArgmaxPartial *partials [[buffer
   const uint cand = (max_v == INFINITY) ? 0xFFFFFFFFu : ((best_v == max_v) ? best_i : 0xFFFFFFFFu);
   const uint win = (max_v == INFINITY) ? 0xFFFFFFFFu : simd_min(cand);
   if (tid == 0u) {
-    out_token[0] = (win < p.vocab) ? win : 0u;
+    const uint token = (win < p.vocab) ? win : 0u;
+    out_token[p.dst_row_offset] = token;
+    next_tokens[p.row] = token;
   }
 }
 
@@ -614,11 +617,11 @@ kernel void nemo_pack_mtp_cache(device const uint *src_tokens [[buffer(0)]],
   const uint k = group;
   if (k >= p.count) return;
   if (tid == 0u) {
-    dst_tokens[k] = src_tokens[k + p.skip];
+    dst_tokens[p.dst_row_offset + k] = src_tokens[p.src_row_offset + k + p.skip];
   }
   device const bfloat *src_h =
-      (!p.skip && k == 0u) ? prev_readout : (readouts + ulong(k + p.skip - 1u) * p.width);
-  device bfloat *dst_h = dst_hidden + ulong(k) * p.width;
+      (!p.skip && k == 0u) ? prev_readout : (readouts + ulong(p.src_row_offset + k + p.skip - 1u) * p.width);
+  device bfloat *dst_h = dst_hidden + ulong(p.dst_row_offset + k) * p.width;
   for (uint d = tid; d < p.width; d += 256u) {
     dst_h[d] = src_h[d];
   }

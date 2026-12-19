@@ -552,6 +552,20 @@ class ServeOptionsTests(unittest.TestCase):
                 )
                 self.assertIn("temperature must be a number in [0, 2]", refusal)
 
+    def test_resident_concurrency(self):
+        for value in (None, 1, 2, 3, 4, 8):
+            with self.subTest(value=value):
+                flags = [] if value is None else [f"--max-concurrent-requests={value}"]
+                launched = launcher.parse_args([*LAUNCHER_ARGS, *flags])
+                args = api.parse_args([*SERVER_ARGS, *serve_options.serve_argv(launched)])
+                if value and value > 2:
+                    with self.assertRaises(api.OptionError):
+                        api._resident_options(args)
+                    continue
+                api._resident_options(args)
+                argv = serve_options.engine_argv(args)
+                self.assertEqual(argv[argv.index("--max-concurrent-requests") + 1], str(value or 2))
+
     def test_shutdown_timeout_survives_launcher_forwarding(self):
         for value in ("0", "off", "0.25", "1.2345678", "5", "15s"):
             with self.subTest(value=value):

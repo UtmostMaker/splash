@@ -2338,7 +2338,7 @@ bool Engine::awaitsPixels(Request &active, uint32_t restoredTokens) {
   std::vector<uint32_t> spans;
   for (uint32_t index = 0; index < active.request.images.size(); ++index) {
     const ImageSpan &span = active.request.images[index];
-    if (span.pixelsOmitted && span.end() > restoredTokens)
+    if (span.pixelsOmitted && span.end() + (config_.imagePatchPixels == 14 ? span.gridHeight / 2 : 0) > restoredTokens)
       spans.push_back(index);
   }
   if (spans.empty())

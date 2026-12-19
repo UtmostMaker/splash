@@ -7,13 +7,13 @@
 // the run-time format `format` among those `formats` switches to. Out of line, as the gate/up pass's moe_gate_up_column
 // is: inlined beside the staged tile, a 10-core M4 (Apple9) under shader validation summed one element of the down
 // pass's staged accumulator wrongly once the pass decoded its formats alone (moe_gguf.metal's moe_formats).
-template <class Formats, class Input>
+template <ushort ColumnRows, class Formats, class Input>
 __attribute__((noinline)) void moe_expert_column(uint format, Input x, uint rows, uint input_size,
                                                  device uchar *w0, device uchar *w1, device uchar *meta, uint column,
                                                  uint g_begin, uint g_end, threadgroup half2 *tl, uint thread_index,
-                                                 uint threads, thread float (&sums)[GGUF_COLUMN_ROWS],
+                                                 uint threads, thread float (&sums)[ColumnRows],
                                                  Formats formats) {
-  column_dot_any<GGUF_COLUMN_ROWS>(format, x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
+  column_dot_any<ColumnRows>(format, x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
                                    thread_index, threads, sums, formats);
 }
 
@@ -61,7 +61,8 @@ inline auto moe_tile_input_rows(uint live) {
 // pass decodes (moe_gguf.metal's moe_formats, every format for gguf-moe's reference). Without `column_tiles` every tile
 // runs the staged tile (moe_gguf.metal's kMoeColumnTiles). Each sum is its expert's scale of the projection
 // (moe_expert_scale) times the products'.
-template <ushort Rows, uint Shared, uint Projection, ushort Partitions, bool Chained = false, class Store,
+template <ushort Rows, uint Shared, uint Projection, ushort Partitions, bool Chained = false,
+          ushort ColumnRows = GGUF_COLUMN_ROWS, class Store,
           class Formats = any_quant_format, class Input>
 inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
@@ -85,9 +86,9 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
              last = moe_partition_first(steps, partition + 1, Partitions);
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
   threadgroup float *parked = reinterpret_cast<threadgroup float *>(my);
-  if (column_tiles && moe_column_tile(tiles, t)) {
-    float sums[GGUF_COLUMN_ROWS];
-    moe_expert_column(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, first, last, tl,
+  if (column_tiles && (ColumnRows == 8 || moe_column_tile(tiles, t))) {
+    float sums[ColumnRows];
+    moe_expert_column<ColumnRows>(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, first, last, tl,
                       simd_group * 32 + simd_lane, Partitions * GGUF_STAGED_THREADS, sums, formats);
     if constexpr (Partitions > 1) {
       for (uint row = 0; row < tile.rows; ++row) parked[row * GGUF_STAGED_COLUMNS + simd_lane] = sums[row];

@@ -21,9 +21,9 @@ kernel void nemo_gdp_conv_silu(device const bfloat *qkvg [[buffer(0)]],
   const float4 w = *reinterpret_cast<device const float4 *>(conv_w + ulong(c) * 4);
 
   for (uint t = 0; t < p.tokens; ++t) {
-    const float x = float(qkvg[ulong(t) * p.qkvg_stride + c]);
+    const float x = float(qkvg[ulong(p.row_offset + t) * p.qkvg_stride + c]);
     const float sum = s0 * w.x + s1 * w.y + s2 * w.z + x * w.w;
-    conv_out[ulong(t) * C + c] = sum / (1.0f + exp(-sum));
+    conv_out[ulong(p.row_offset + t) * C + c] = sum / (1.0f + exp(-sum));
     s0 = s1;
     s1 = s2;
     s2 = x;
@@ -50,7 +50,7 @@ kernel void nemo_gdp_prep_qk_gb(device float *conv_out [[buffer(0)]],
   const uint t = group.y;
   if (h >= p.heads || t >= p.tokens) return;
 
-  const ulong base_row = ulong(t) * p.conv_channels;
+  const ulong base_row = ulong(p.row_offset + t) * p.conv_channels;
   const uint q_dim = p.heads * p.key_dim;
   ulong vec_offset = 0;
   float extra_scale = 1.0f;
@@ -69,14 +69,14 @@ kernel void nemo_gdp_prep_qk_gb(device float *conv_out [[buffer(0)]],
   ptr[lane] = v * inv;
 
   if (sg == 0 && lane == 0) {
-    device const bfloat *ba_row = ba + ulong(t) * p.ba_stride;
+    device const bfloat *ba_row = ba + ulong(p.row_offset + t) * p.ba_stride;
     for (uint r = 0; r < p.householder; ++r) {
       const float b_raw = float(ba_row[r * p.heads + h]);
-      beta_out[(ulong(t) * p.householder + r) * p.heads + h] = 1.0f / (1.0f + exp(-b_raw));
+      beta_out[(ulong(p.row_offset + t) * p.householder + r) * p.heads + h] = 1.0f / (1.0f + exp(-b_raw));
     }
     const float a_raw = float(ba_row[p.householder * p.heads + h]) + dt_bias[h];
     const float sp = a_raw > 20.0f ? a_raw : log(1.0f + exp(a_raw));
-    decay_out[ulong(t) * p.heads + h] = exp(ssm_a[h] * sp);
+    decay_out[ulong(p.row_offset + t) * p.heads + h] = exp(ssm_a[h] * sp);
   }
 }
 
@@ -120,7 +120,7 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
   for (uint t0 = 0; t0 < p.tokens; t0 += 4u) {
     const uint bt_len = min(4u, p.tokens - t0);
     for (uint bt = 0; bt < bt_len; ++bt) {
-      device const float *row = conv_out + ulong(t0 + bt) * p.conv_channels;
+      device const float *row = conv_out + ulong(p.row_offset + t0 + bt) * p.conv_channels;
       if (sg == 0u) {
         tg_qk[bt][0][lane] = *reinterpret_cast<device const float4 *>(row + ulong(h) * p.key_dim + lane * 4u);
       } else {
@@ -134,10 +134,10 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
         tg_v[bt][r][j] = row[v_base + ulong(r * p.heads + h) * p.val_dim + dv_base + j];
       }
       if (tid < 3u) {
-        tg_beta[bt][tid] = beta_in[(ulong(t0 + bt) * p.householder + tid) * p.heads + h];
+        tg_beta[bt][tid] = beta_in[(ulong(p.row_offset + t0 + bt) * p.householder + tid) * p.heads + h];
       }
       if (tid == 3u) {
-        tg_decay[bt] = decay_in[ulong(t0 + bt) * p.heads + h];
+        tg_decay[bt] = decay_in[ulong(p.row_offset + t0 + bt) * p.heads + h];
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -174,7 +174,7 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
       res += simd_shuffle_xor(res, 2);
       res += simd_shuffle_xor(res, 4);
       if (k_lane == 0u) {
-        out_f32[(ulong(t0 + bt) * p.heads + h) * p.val_dim + dv] = res;
+        out_f32[(ulong(p.row_offset + t0 + bt) * p.heads + h) * p.val_dim + dv] = res;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -212,6 +212,9 @@ kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
   threadgroup float tg_gated[64];   // 256 B
   threadgroup float red[2];
 
+  qkvg += ulong(p.row_offset) * p.qkvg_stride;
+  ba += ulong(p.row_offset) * p.ba_stride;
+  dst_bf16 += ulong(p.row_offset) * p.heads * p.val_dim;
   const uint h = group;
   if (h >= p.heads) return;
   const uint tid = sg * 32 + lane;
@@ -349,11 +352,11 @@ kernel void nemo_gdp_verify_fused(device const bfloat *qkvg [[buffer(0)]],
   }
 
   for (uint t = 0; t < p.tokens; ++t) {
-    device const float *conv_prev = (t == 0u) ? conv_state_in : (conv_snaps + ulong(t - 1u) * conv_slot_elems);
-    device float *conv_next = conv_snaps + ulong(t) * conv_slot_elems;
-    device const bfloat *row_qkvg = qkvg + ulong(t) * p.qkvg_stride;
-    device const bfloat *row_ba = ba + ulong(t) * p.ba_stride;
-    device bfloat *row_dst = dst_bf16 + ulong(t) * (p.heads * p.val_dim);
+    device const float *conv_prev = (t == 0u) ? conv_state_in : (conv_snaps + ulong(p.row_offset + t - 1u) * conv_slot_elems);
+    device float *conv_next = conv_snaps + ulong(p.row_offset + t) * conv_slot_elems;
+    device const bfloat *row_qkvg = qkvg + ulong(p.row_offset + t) * p.qkvg_stride;
+    device const bfloat *row_ba = ba + ulong(p.row_offset + t) * p.ba_stride;
+    device bfloat *row_dst = dst_bf16 + ulong(p.row_offset + t) * (p.heads * p.val_dim);
 
     const auto conv_ch = [&](uint c) -> float {
       const float s0 = conv_prev[c];
@@ -400,7 +403,7 @@ kernel void nemo_gdp_verify_fused(device const bfloat *qkvg [[buffer(0)]],
     const float b0 = tg_beta[0], b1 = tg_beta[1], b2 = tg_beta[2];
     const float4 k0 = tg_k[0][lane], k1 = tg_k[1][lane], k2 = tg_k[2][lane];
     const float4 qv = tg_q[lane];
-    device float *ssm_snap = ssm_snaps + ulong(t) * ssm_slot_elems;
+    device float *ssm_snap = ssm_snaps + ulong(p.row_offset + t) * ssm_slot_elems;
 
     for (uint iter = 0; iter < 8; ++iter) {
       const uint dv = iter * 8 + sg;
@@ -453,13 +456,13 @@ kernel void nemo_gdp_gate_norm(device const float *out_f32 [[buffer(0)]],
   if (h >= p.heads || t >= p.tokens || tid >= p.val_dim) return;
 
   const uint ch = h * p.val_dim + tid;
-  const float o = out_f32[ulong(t) * (p.heads * p.val_dim) + ch];
-  const float g = float(qkvg[ulong(t) * p.qkvg_stride + p.conv_channels + ch]);
+  const float o = out_f32[ulong(p.row_offset + t) * (p.heads * p.val_dim) + ch];
+  const float g = float(qkvg[ulong(p.row_offset + t) * p.qkvg_stride + p.conv_channels + ch]);
   const float gated = o * (g / (1.0f + exp(-g)));
 
   const float sq = simd_sum(gated * gated);
   if (lane == 0) red[sg] = sq;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inv = rsqrt((red[0] + red[1]) / float(p.val_dim) + p.rms_eps);
-  dst_bf16[ulong(t) * (p.heads * p.val_dim) + ch] = bfloat(gated * inv * ssm_norm[ch]);
+  dst_bf16[ulong(p.row_offset + t) * (p.heads * p.val_dim) + ch] = bfloat(gated * inv * ssm_norm[ch]);
 }

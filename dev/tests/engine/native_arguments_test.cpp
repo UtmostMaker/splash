@@ -3,6 +3,7 @@
 
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
+#include "TestGguf.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/WeightSource.hpp"
@@ -351,6 +352,25 @@ void testStreamedMemoryAndSpill() {
   require(parse(model, {"auto", "auto", "--kv-spill", "always"}).kvSpillAlways, "--kv-spill always was not read");
 }
 
+void testResidentConcurrency() {
+  test::TemporaryDirectory directory{"splash-resident-arguments"};
+  const auto target = directory.path() / "target";
+  std::filesystem::create_directory(target);
+  test::writeFile(target / "model.gguf",
+                  test::gguf::file({test::gguf::stringKey("general.architecture", "nemochonk")},
+                                   {{"test.weight", {1}, 0, {0, 0, 0, 0}}}));
+  const std::vector<std::string> base{"serve-native", directory.path().string(), "auto", "auto"};
+  require(parseCommand(base).lanes == 2, "resident default concurrency");
+  for (uint32_t lanes : {1u, 2u, 3u, 4u, 8u}) {
+    auto command = base;
+    command.insert(command.end(), {"--max-concurrent-requests", std::to_string(lanes)});
+    if (lanes <= 2)
+      require(parseCommand(command).lanes == lanes, "resident concurrency override");
+    else
+      rejects([&] { parseCommand(command); }, "resident targets require", "resident concurrency above two");
+  }
+}
+
 // A command line the server never writes is refused with what is wrong.
 void testRefusals() {
   const ModelDirectory model;
@@ -527,6 +547,7 @@ int main(int argc, char **argv) {
     testContendedPrefillRows();
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();
+    testResidentConcurrency();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";

@@ -16,6 +16,7 @@
 #include "ops/Vision.hpp"
 #include "ops/Weights.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -62,6 +63,7 @@ struct NemoChonkConfig final {
 enum class NemoKvFormat : uint8_t { BFloat16, Fp8E4M3 };
 
 struct NemoChonkOptions final {
+  uint32_t lanes = 1;
   uint32_t maxSeqLen = 8192;
   uint32_t maxChunkRows = 512;
   NemoKvFormat kvFormat = NemoKvFormat::BFloat16;
@@ -96,16 +98,32 @@ struct NemoAneStats final {
   std::string description;
 };
 
+struct NemoDecodeLane final {
+  uint32_t lane;
+  std::span<const uint32_t> tokens; // Anchor plus lookup tokens, or the anchor alone for MTP.
+  std::span<const uint32_t> pages;
+  uint32_t allowMask;
+  uint32_t mtpDepth = 0;
+};
+
+struct NemoRows final {
+  uint32_t lane, offset, count, position;
+};
+
 struct NemoPendingCommand final {
   metal::CommandTicket ticket;
   uint32_t rows = 0;
   bool useAneMixer = false;
   bool useAneFfn = false;
+  std::array<NemoRows, 2> ranges{};
+  uint32_t width = 1;
+  bool verify = false;
 };
 
 class NemoChonkModel final {
 public:
   static constexpr std::string_view family = "NemoChonk-Nano-95B-A7B";
+  static constexpr uint32_t maxLanes = 2;
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t defaultChunkRows = 512;
@@ -122,15 +140,18 @@ public:
                ? 8ULL * kv::kPageTokens * (2ULL * 256u * 2u + 128u * 2u)
                : 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
+  static constexpr uint64_t mtpPageBytes = uint64_t{kv::kPageTokens} * (2 * 256 + 128) * sizeof(uint16_t);
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
                                               NemoKvFormat format = NemoKvFormat::BFloat16,
-                                              bool hasVision = false) noexcept;
+                                              bool hasVision = false, uint32_t lanes = 1,
+                                              bool hasMtp = false) noexcept;
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
                                             NemoKvFormat format = NemoKvFormat::BFloat16,
-                                            bool hasVision = false) noexcept;
+                                            bool hasVision = false, uint32_t lanes = 1,
+                                            bool hasMtp = false) noexcept;
   [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled,
                                                           NemoKvFormat format = NemoKvFormat::BFloat16,
-                                                          uint32_t maxImagePatches = 0) noexcept;
+                                                          uint32_t maxImagePatches = 0, uint32_t lanes = 1) noexcept;
   [[nodiscard]] static std::vector<std::filesystem::path> findGgufsInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static std::optional<std::filesystem::path> findMtpGgufInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static std::optional<std::filesystem::path> findVisionGgufInDirectory(const std::filesystem::path &path);
@@ -147,8 +168,8 @@ public:
 
   [[nodiscard]] const NemoChonkConfig &config() const noexcept { return config_; }
   [[nodiscard]] const NemoChonkOptions &options() const noexcept { return options_; }
-  [[nodiscard]] uint32_t position() const noexcept { return position_; }
-  [[nodiscard]] uint32_t length() const noexcept { return position_; }
+  [[nodiscard]] uint32_t position(uint32_t lane = 0) const { return lanes_.at(lane).position; }
+  [[nodiscard]] uint32_t length(uint32_t lane = 0) const { return position(lane); }
   [[nodiscard]] uint64_t weightBytes() const noexcept { return weightBytes_; }
   [[nodiscard]] uint64_t stateBytes() const noexcept { return stateBytes_; }
   [[nodiscard]] uint64_t scratchBytes() const noexcept { return scratchBytes_; }
@@ -161,21 +182,20 @@ public:
   [[nodiscard]] const ops::AneNemoFfn *aneFfn() const noexcept { return aneFfn_.get(); }
   [[nodiscard]] bool hasMtp() const noexcept { return hasMtp_; }
   [[nodiscard]] uint64_t kvBytesPerPage() const noexcept {
-    return pageBytes(options_.kvFormat) +
-           (hasMtp_ ? 1ULL * kv::kPageTokens * (2ULL * 256u * 2u + 128u * 2u) : 0ULL);
+    return pageBytes(options_.kvFormat) + (hasMtp_ ? mtpPageBytes : 0);
   }
   [[nodiscard]] NemoAneStats aneStats() const;
   [[nodiscard]] WeightMemory &weightMemory() noexcept;
 
   // Reset all recurrent GDP states and page table to position 0.
-  void reset();
-  void prepareImages(const ::splash::ModelRequest &request);
-  void dropImages() noexcept;
+  void reset(uint32_t lane = 0);
+  void prepareImages(const ::splash::ModelRequest &request, uint32_t lane = 0);
+  void dropImages(uint32_t lane = 0);
 
   // Composite GDP recurrent state snapshot size and capture/restore for prefix cache.
   [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept;
-  void captureState(std::span<uint8_t> dst) const;
-  void restoreState(uint32_t boundary, std::span<const uint8_t> src);
+  void captureState(std::span<uint8_t> dst, uint32_t lane = 0) const;
+  void restoreState(uint32_t boundary, std::span<const uint8_t> src, uint32_t lane = 0);
 
   // Paged KV management for Splash's resident server path.
   [[nodiscard]] uint64_t kvPageBytes() const noexcept { return kvBytesPerPage(); }
@@ -188,10 +208,15 @@ public:
   [[nodiscard]] NemoPendingCommand submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
                                                std::span<const uint32_t> pages,
                                                metal::CommandCompletion completion = {},
-                                               uint32_t argmaxAllowMask = NEMO_ALLOW_ALL);
+                                               uint32_t argmaxAllowMask = NEMO_ALLOW_ALL, uint32_t lane = 0);
   [[nodiscard]] NemoChonkStepStats finishChunk(NemoPendingCommand &pending);
 
-  // Transactional multi-row verification: executes tokens without mutating position_ or GDP state.
+  // The engine owns physical pages. Each input must have a private writable tail.
+  // For a verify command call finishVerify then commitVerify for every range, including
+  // any plain anchor. Otherwise finishChunk advances all lanes directly.
+  [[nodiscard]] NemoPendingCommand submitDecode(std::span<const NemoDecodeLane> batch,
+                                                 metal::CommandCompletion completion = {});
+  // Transactional multi-row verification leaves committed state intact.
   // Call finishVerify(), optionally captureVerifySlot(), then commitVerify(acceptedRows).
   [[nodiscard]] NemoPendingCommand submitVerify(std::span<const uint32_t> tokens,
                                                 std::span<const uint32_t> pages,
@@ -203,9 +228,9 @@ public:
                                                    std::span<const uint32_t> pages, uint32_t allowMask,
                                                    metal::CommandCompletion completion = {});
   NemoChonkStepStats finishVerify(NemoPendingCommand &pending);
-  void captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst) const;
-  void commitVerify(uint32_t acceptedRows);
-  [[nodiscard]] uint32_t draftedToken(uint32_t index) const noexcept;
+  void captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst, uint32_t lane = 0) const;
+  void commitVerify(uint32_t acceptedRows, uint32_t lane = 0);
+  [[nodiscard]] uint32_t draftedToken(uint32_t index, uint32_t lane = 0) const;
 
   // Prefill a sequence of prompt tokens (chunked into <= maxChunkRows commands).
   // Computes FP32 logits for the final token of the sequence.
@@ -295,6 +320,17 @@ private:
     metal::MetalBuffer embeddings;
   };
 
+  struct Lane final {
+    std::vector<GdpState> gdp;
+    std::vector<ActiveImage> images;
+    metal::MetalBuffer pages, prevReadout;
+    uint32_t position = 0;
+    uint32_t pending = 0;
+    uint32_t offset = 0;
+  };
+  void stagePages(uint32_t lane, uint32_t count, std::span<const uint32_t> pages);
+  void addDsa(metal::CommandGraph &graph, std::span<const NemoRows> ranges, uint32_t rows,
+              const LayerWeights *layer, bool cacheOnly) const;
   void loadWeights(const std::vector<std::filesystem::path> &ggufPaths);
   void loadMtpWeights();
   void loadVisionWeights();
@@ -303,24 +339,25 @@ private:
   void initAneFfn();
   void releaseAne();
   void restoreAne();
-  void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
+  void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows, bool packed) const;
   void addShortcutMoeWeights(metal::CommandGraph &graph, const metal::MetalBuffer &expProbsB,
                              const ops::QuantizedSegment &router, const ops::Projection &latentDown,
                              const ops::Projection &latentUp, const ops::ExpertChunks &expertChunks,
                              const metal::MetalBuffer &ffnRoutedNorm, uint32_t upFmt, uint32_t dnFmt,
-                             uint32_t rows) const;
+                             uint32_t rows, bool packed) const;
   void addMtpPredict(metal::CommandGraph &graph, const metal::MetalBuffer &tokBuf, const metal::MetalBuffer &hidBuf,
-                     uint32_t physicalPos, uint32_t rows, bool cacheOnly) const;
+                     std::span<const NemoRows> ranges, uint32_t rows, bool cacheOnly) const;
   void addTargetForward(metal::CommandGraph &graph, uint32_t rows, bool computeLogits, uint32_t logitRows,
                         std::span<const uint32_t> argmaxAllowMasks, bool verifyMode, bool useAneMixer,
-                        bool useAneFfn, const metal::MetalBuffer &readoutDst) const;
+                        bool useAneFfn, const metal::MetalBuffer &readoutDst,
+                        std::span<const NemoRows> ranges) const;
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
   NemoPendingCommand submitForward(std::span<const uint32_t> tokens, bool computeLogits, uint32_t logitRows,
                                    std::span<const uint32_t> pages, metal::CommandCompletion completion,
-                                   std::span<const uint32_t> argmaxAllowMasks, bool verifyMode);
+                                   std::span<const uint32_t> argmaxAllowMasks, bool verifyMode, uint32_t lane);
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                const ops::Projection &proj, const metal::MetalBuffer &output,
-                               uint32_t rows, ops::PreparedInput prepared = {}) const;
+                               uint32_t rows, ops::PreparedInput prepared = {}, bool packed = false) const;
 
   class ManagedWeights;
 
@@ -342,7 +379,8 @@ private:
   ops::Projection lmHead_;
 
   std::vector<LayerWeights> layers_;
-  std::vector<GdpState> gdpStates_;
+  std::vector<Lane> lanes_;
+  // One transaction spans at most eight disjoint snapshot rows across all lanes.
   std::vector<GdpVerifySnap> gdpVerifySnaps_;
   std::vector<DsaState> dsaStates_;
   std::filesystem::path modelSourcePath_;
@@ -352,7 +390,6 @@ private:
   std::unique_ptr<OpenGguf> visionGguf_;
   metal::MetalBuffer visionImage_;
   std::unique_ptr<ops::Pixtral> encoder_;
-  std::vector<ActiveImage> activeImages_;
 
   // Shared constant buffers for MoE.
   metal::MetalBuffer slotTable_;
@@ -362,7 +399,6 @@ private:
 
   // Scratch buffers.
   metal::MetalBuffer tokensBuf_;
-  metal::MetalBuffer pageTableBuf_;
   metal::MetalBuffer streams_;
   metal::MetalBuffer normOut_;
   metal::MetalBuffer shortcutOut_;
@@ -403,7 +439,6 @@ private:
   ops::MoeScratch moeScratch_{};
   ops::LinearScratch linearScratch_{};
   metal::MetalBuffer prefillReadouts_;
-  metal::MetalBuffer prevReadout_;
   metal::MetalBuffer mtpEmb_;
   metal::MetalBuffer mtpPair_;
   metal::MetalBuffer mtpResid_;
@@ -413,8 +448,6 @@ private:
   std::unique_ptr<ops::AneNemoMixer> aneMixer_;
   std::unique_ptr<ops::AneNemoFfn> aneFfn_;
 
-  uint32_t position_ = 0;
-  uint32_t pendingVerifyRows_ = 0;
   uint64_t weightBytes_ = 0;
   uint64_t stateBytes_ = 0;
   uint64_t scratchBytes_ = 0;

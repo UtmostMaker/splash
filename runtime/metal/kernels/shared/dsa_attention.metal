@@ -105,7 +105,7 @@ kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
   if (r >= p.rows) return;
   const ulong pos = dsa_phys_pos(page_table, p.first_pos + r);
 
-  device const bfloat *qkv_row = qkv + ulong(r) * p.qkv_stride;
+  device const bfloat *qkv_row = qkv + ulong(p.row_offset + r) * p.qkv_stride;
   const uint k_off = p.qkv_stride - 2u * p.head_dim;
   const uint v_off = p.qkv_stride - p.head_dim;
   const uint kv_blocks = p.head_dim >> 7;
@@ -126,7 +126,7 @@ kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  const float x = float(ik_raw[ulong(r) * p.idx_dim + tid]);
+  const float x = float(ik_raw[ulong(p.row_offset + r) * p.idx_dim + tid]);
   const float sum_sg = simd_sum(x);
   if (lane == 0u) red[sg] = sum_sg;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -172,13 +172,13 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
   const uint s_base = group.x * 128u + sg * 32u;
   if (s_base >= p.kv_len) return;
 
-  device const bfloat4 *iq4 = reinterpret_cast<device const bfloat4 *>(iq + ulong(r) * p.idx_heads * p.idx_dim);
+  device const bfloat4 *iq4 = reinterpret_cast<device const bfloat4 *>(iq + ulong(p.row_offset + r) * p.idx_heads * p.idx_dim);
   const float4 q0 = float4(iq4[0u * 32u + lane]);
   const float4 q1 = float4(iq4[1u * 32u + lane]);
   const float4 q2 = float4(iq4[2u * 32u + lane]);
   const float4 q3 = float4(iq4[3u * 32u + lane]);
 
-  device const float *iw_row = iw + ulong(r) * p.iw_stride;
+  device const float *iw_row = iw + ulong(p.row_offset + r) * p.iw_stride;
   const float w0 = iw_row[0] * p.weight_scale;
   const float w1 = iw_row[1] * p.weight_scale;
   const float w2 = iw_row[2] * p.weight_scale;
@@ -274,7 +274,7 @@ kernel void nemo_dsa_indexer_scores_prefill(device const bfloat *iq [[buffer(0)]
   if (tid < 64u) {
     const uint rl = tid >> 2;
     const uint h = tid & 3u;
-    sw[tid] = (rl < r_len) ? (iw[ulong(r_base + rl) * p.iw_stride + h] * p.weight_scale) : 0.0f;
+    sw[tid] = (rl < r_len) ? (iw[ulong(p.row_offset + r_base + rl) * p.iw_stride + h] * p.weight_scale) : 0.0f;
   }
 
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
@@ -290,7 +290,7 @@ kernel void nemo_dsa_indexer_scores_prefill(device const bfloat *iq [[buffer(0)]
       half4 v = half4(0.0h);
       if (rl < r_len) {
         v = half4(float4(*reinterpret_cast<device const bfloat4 *>(
-            iq + (ulong(r_base + rl) * 4u + h) * 128u + vec * 4u)));
+            iq + (ulong(p.row_offset + r_base + rl) * 4u + h) * 128u + vec * 4u)));
       }
       *reinterpret_cast<threadgroup half4 *>(sq + rl * kStride + vec * 4u) = v;
     }
@@ -360,7 +360,7 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
   if (n <= p.top_k) return;
 
   device const float *row_scores = scores + ulong(r) * p.score_stride;
-  device uint *row_topk = topk_idx + ulong(r) * p.top_k;
+  device uint *row_topk = topk_idx + ulong(p.row_offset + r) * p.top_k;
 
   uint prefix = 0u;
   uint prefix_mask = 0u;
@@ -764,7 +764,7 @@ kernel void nemo_dsa_topk_decode_scatter(device const float *scores [[buffer(0)]
 
   device const float *row_scores = scores + ulong(r) * p.score_stride;
   device const uint *row_scratch = scratch + ulong(r) * p.scratch_stride;
-  device uint *row_topk = topk_idx + ulong(r) * p.top_k;
+  device uint *row_topk = topk_idx + ulong(p.row_offset + r) * p.top_k;
 
   const uint rem = row_scratch[kTopkStateBase + 2u];
   const uint my_gt = row_scratch[kTopkGtBase + group];
@@ -874,11 +874,11 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
   const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
   const bool sparse = valid_keys > p.top_k;
   const uint total_keys = sparse ? p.top_k : valid_keys;
-  device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
+  device const uint *row_topk = sparse ? (topk_idx + ulong(p.row_offset + r) * p.top_k) : nullptr;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
 
   // Stage Q[16, 256] pre-scaled by attn_scale (=0.0625) into half TG memory.
-  device const bfloat4 *q_src = reinterpret_cast<device const bfloat4 *>(qkv + ulong(r) * p.q_stride);
+  device const bfloat4 *q_src = reinterpret_cast<device const bfloat4 *>(qkv + ulong(p.row_offset + r) * p.q_stride);
   for (uint idx = tid; idx < 1024; idx += 128) {
     const uint h = idx >> 6;
     const uint vec = idx & 63u;
@@ -1035,8 +1035,8 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
   // Final normalization & coalesced BF16 store.
   const float inv0 = 1.0f / l_head[l.fm];
   const float inv1 = 1.0f / l_head[8 + l.fm];
-  device bfloat *dst0 = out + ulong(r) * 4096 + ulong(l.fm) * 256 + sg * 16 + l.fn;
-  device bfloat *dst1 = out + ulong(r) * 4096 + ulong(8 + l.fm) * 256 + sg * 16 + l.fn;
+  device bfloat *dst0 = out + ulong(p.row_offset + r) * 4096 + ulong(l.fm) * 256 + sg * 16 + l.fn;
+  device bfloat *dst1 = out + ulong(p.row_offset + r) * 4096 + ulong(8 + l.fm) * 256 + sg * 16 + l.fn;
 #pragma unroll
   for (uint chunk = 0; chunk < 4; ++chunk) {
     const uint col_off = chunk * 64;
@@ -1108,9 +1108,11 @@ kernel void nemo_dsa_mqa_decode_split(device const bfloat *qkv [[buffer(0)]],
   const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
   const bool sparse = valid_keys > p.top_k;
   const uint total_keys = sparse ? p.top_k : valid_keys;
-  device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
+  device const uint *row_topk = sparse ? (topk_idx + ulong(p.row_offset + r) * p.top_k) : nullptr;
 
-  const uint chunk = (total_keys + p.splits - 1) / p.splits;
+  // Keep the scalar reduction tree when a verification crosses a 16-key boundary.
+  const uint splits = clamp((total_keys + 15u) / 16u, 1u, p.splits);
+  const uint chunk = (total_keys + splits - 1) / splits;
   const uint k_begin = min(total_keys, sp * chunk);
   const uint k_end = min(total_keys, k_begin + chunk);
 
@@ -1128,7 +1130,7 @@ kernel void nemo_dsa_mqa_decode_split(device const bfloat *qkv [[buffer(0)]],
   }
 
   device const bfloat4 *q_ptr = reinterpret_cast<device const bfloat4 *>(
-      qkv + ulong(r) * p.q_stride + ulong(h) * 256);
+      qkv + ulong(p.row_offset + r) * p.q_stride + ulong(h) * 256);
   const float4 q0 = float4(q_ptr[lane * 2]);
   const float4 q1 = float4(q_ptr[lane * 2 + 1]);
 
@@ -1200,7 +1202,7 @@ kernel void nemo_dsa_mqa_decode_reduce(device const float *partial_m [[buffer(0)
     }
   }
 
-  out[(ulong(r) * p.n_heads + h) * 256 + tid] = bfloat(o_tot / l_tot);
+  out[(ulong(p.row_offset + r) * p.n_heads + h) * 256 + tid] = bfloat(o_tot / l_tot);
 }
 
 // --- BF16 lossless KV variants (restored from 060d08e with red[4] WAR barriers) ---
@@ -1224,7 +1226,7 @@ kernel void nemo_dsa_write_cache_bf16(device const bfloat *qkv [[buffer(0)]],
   if (r >= p.rows) return;
   const ulong pos = dsa_phys_pos(page_table, p.first_pos + r);
 
-  device const bfloat *qkv_row = qkv + ulong(r) * p.qkv_stride;
+  device const bfloat *qkv_row = qkv + ulong(p.row_offset + r) * p.qkv_stride;
   const uint k_off = p.qkv_stride - 2 * p.head_dim;
   const uint v_off = p.qkv_stride - p.head_dim;
   for (uint d = tid; d < p.head_dim; d += 128) {
@@ -1232,7 +1234,7 @@ kernel void nemo_dsa_write_cache_bf16(device const bfloat *qkv [[buffer(0)]],
     v_cache[pos * p.head_dim + d] = qkv_row[v_off + d];
   }
 
-  const float x = float(ik_raw[ulong(r) * p.idx_dim + tid]);
+  const float x = float(ik_raw[ulong(p.row_offset + r) * p.idx_dim + tid]);
   const float sum_sg = simd_sum(x);
   if (lane == 0) red[sg] = sum_sg;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1273,13 +1275,13 @@ kernel void nemo_dsa_indexer_scores_bf16(device const bfloat *iq [[buffer(0)]],
   const uint s_base = group.x * 128u + sg * 32u;
   if (s_base >= p.kv_len) return;
 
-  device const bfloat4 *iq4 = reinterpret_cast<device const bfloat4 *>(iq + ulong(r) * p.idx_heads * p.idx_dim);
+  device const bfloat4 *iq4 = reinterpret_cast<device const bfloat4 *>(iq + ulong(p.row_offset + r) * p.idx_heads * p.idx_dim);
   const float4 q0 = float4(iq4[0u * 32u + lane]);
   const float4 q1 = float4(iq4[1u * 32u + lane]);
   const float4 q2 = float4(iq4[2u * 32u + lane]);
   const float4 q3 = float4(iq4[3u * 32u + lane]);
 
-  device const float *iw_row = iw + ulong(r) * p.iw_stride;
+  device const float *iw_row = iw + ulong(p.row_offset + r) * p.iw_stride;
   const float w0 = iw_row[0] * p.weight_scale;
   const float w1 = iw_row[1] * p.weight_scale;
   const float w2 = iw_row[2] * p.weight_scale;
@@ -1362,7 +1364,7 @@ kernel void nemo_dsa_indexer_scores_prefill_bf16(device const bfloat *iq [[buffe
   if (tid < 64u) {
     const uint rl = tid >> 2;
     const uint h = tid & 3u;
-    sw[tid] = (rl < r_len) ? (iw[ulong(r_base + rl) * p.iw_stride + h] * p.weight_scale) : 0.0f;
+    sw[tid] = (rl < r_len) ? (iw[ulong(p.row_offset + r_base + rl) * p.iw_stride + h] * p.weight_scale) : 0.0f;
   }
 
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
@@ -1378,7 +1380,7 @@ kernel void nemo_dsa_indexer_scores_prefill_bf16(device const bfloat *iq [[buffe
       half4 v = half4(0.0h);
       if (rl < r_len) {
         v = half4(float4(*reinterpret_cast<device const bfloat4 *>(
-            iq + (ulong(r_base + rl) * 4u + h) * 128u + vec * 4u)));
+            iq + (ulong(p.row_offset + r_base + rl) * 4u + h) * 128u + vec * 4u)));
       }
       *reinterpret_cast<threadgroup half4 *>(sq + rl * kStride + vec * 4u) = v;
     }
@@ -1454,11 +1456,11 @@ kernel void nemo_dsa_mqa_prefill_bf16(device const bfloat *qkv [[buffer(0)]],
   const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
   const bool sparse = valid_keys > p.top_k;
   const uint total_keys = sparse ? p.top_k : valid_keys;
-  device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
+  device const uint *row_topk = sparse ? (topk_idx + ulong(p.row_offset + r) * p.top_k) : nullptr;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
 
   // Stage Q[16, 256] pre-scaled by attn_scale (=0.0625) into half TG memory.
-  device const bfloat4 *q_src = reinterpret_cast<device const bfloat4 *>(qkv + ulong(r) * p.q_stride);
+  device const bfloat4 *q_src = reinterpret_cast<device const bfloat4 *>(qkv + ulong(p.row_offset + r) * p.q_stride);
   for (uint idx = tid; idx < 1024; idx += 128) {
     const uint h = idx >> 6;
     const uint vec = idx & 63u;
@@ -1595,8 +1597,8 @@ kernel void nemo_dsa_mqa_prefill_bf16(device const bfloat *qkv [[buffer(0)]],
   // Final normalization & coalesced BF16 store.
   const float inv0 = 1.0f / l_head[l.fm];
   const float inv1 = 1.0f / l_head[8 + l.fm];
-  device bfloat *dst0 = out + ulong(r) * 4096 + ulong(l.fm) * 256 + sg * 16 + l.fn;
-  device bfloat *dst1 = out + ulong(r) * 4096 + ulong(8 + l.fm) * 256 + sg * 16 + l.fn;
+  device bfloat *dst0 = out + ulong(p.row_offset + r) * 4096 + ulong(l.fm) * 256 + sg * 16 + l.fn;
+  device bfloat *dst1 = out + ulong(p.row_offset + r) * 4096 + ulong(8 + l.fm) * 256 + sg * 16 + l.fn;
 #pragma unroll
   for (uint chunk = 0; chunk < 4; ++chunk) {
     const uint col_off = chunk * 64;
@@ -1659,9 +1661,11 @@ kernel void nemo_dsa_mqa_decode_split_bf16(device const bfloat *qkv [[buffer(0)]
   const uint valid_keys = (pos + 1u > p.min_pos) ? (pos + 1u - p.min_pos) : 0u;
   const bool sparse = valid_keys > p.top_k;
   const uint total_keys = sparse ? p.top_k : valid_keys;
-  device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
+  device const uint *row_topk = sparse ? (topk_idx + ulong(p.row_offset + r) * p.top_k) : nullptr;
 
-  const uint chunk = (total_keys + p.splits - 1) / p.splits;
+  // Keep the scalar reduction tree when a verification crosses a 16-key boundary.
+  const uint splits = clamp((total_keys + 15u) / 16u, 1u, p.splits);
+  const uint chunk = (total_keys + splits - 1) / splits;
   const uint k_begin = min(total_keys, sp * chunk);
   const uint k_end = min(total_keys, k_begin + chunk);
 
@@ -1679,7 +1683,7 @@ kernel void nemo_dsa_mqa_decode_split_bf16(device const bfloat *qkv [[buffer(0)]
   }
 
   device const bfloat4 *q_ptr = reinterpret_cast<device const bfloat4 *>(
-      qkv + ulong(r) * p.q_stride + ulong(h) * 256);
+      qkv + ulong(p.row_offset + r) * p.q_stride + ulong(h) * 256);
   const float4 q0 = float4(q_ptr[lane * 2]);
   const float4 q1 = float4(q_ptr[lane * 2 + 1]);
 

@@ -1,5 +1,5 @@
 #include "engine/NativeArguments.hpp"
-#include "model/NemoChonk.hpp"
+#include "model/ResidentDecoder.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -89,7 +89,7 @@ void requireModelRoot(std::string_view argument, NativeArguments &result) {
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
   if (!std::filesystem::is_directory(root / "target", error))
     throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  result.residentTarget = model::NemoChonkModel::isNemoChonkDirectory(root / "target");
+  result.residentTarget = model::ResidentDecoder::matches(root / "target");
   if (!result.residentTarget && !std::filesystem::is_directory(root / "draft", error))
     throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
 }
@@ -109,8 +109,7 @@ model::ModelDescriptor inspectModel(const std::filesystem::path &root,
 } // namespace
 
 NativeArguments parseNativeArguments(int argc, const char *const *argv, bool apple7Or8) {
-  if (argc < 5)
-    throw UsageError("serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
+  if (argc < 5) throw UsageError("serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   NativeArguments result;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
@@ -124,7 +123,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   }
   // Options follow as --name value pairs; a missing value fails its check.
   bool boundPrefill = true;
-  uint32_t prefillBound = 0;
+  uint32_t prefillBound = 0, requestedLanes = 0;
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
@@ -238,7 +237,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
           result.gpuSharePercent > 100)
         throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
     } else if (option == "--max-concurrent-requests") {
-      if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
+      if (!parsePositive(value, requestedLanes) || requestedLanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
     } else if (option == "--relaunch-context") {
@@ -267,10 +266,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
     throw UsageError("--cache-dir requires --persistent-cache on");
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>(argv[3], "MAX_CONTEXT");
+  if (requestedLanes || result.residentTarget) result.lanes = requestedLanes ? requestedLanes : model::ResidentDecoder::maxLanes;
   if (result.residentTarget) {
-    if (loopAdapter || result.lanes != 1) throw UsageError("this target runs one request at a time without a loop adapter");
+    if (loopAdapter || result.lanes > model::ResidentDecoder::maxLanes) throw UsageError("resident targets require --max-concurrent-requests 1 or 2 and no loop adapter");
     if (result.kvFormatExplicit && !result.residentKvFp8 && result.kvFormat != kv::Format::BFloat16) throw UsageError("--kv-format for resident targets requires bf16 or fp8");
-    if (result.maxContext > model::NemoChonkModel::maximumContext) throw UsageError("MAX_CONTEXT exceeds the target's native context");
+    if (result.maxContext > model::ResidentDecoder::maximumContext) throw UsageError("MAX_CONTEXT exceeds the target's native context");
   } else {
     if (result.residentKvFp8) throw UsageError("--kv-format requires " + kv::formatChoices());
     try {
@@ -282,7 +282,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   if (relaunchContext) {
     const uint32_t most =
         result.maxContext ? result.maxContext
-        : result.residentTarget ? model::NemoChonkModel::maximumContext
+        : result.residentTarget ? model::ResidentDecoder::maximumContext
                                 : result.model.capabilities.maximumContextTokens;
     if (!parsePositive(*relaunchContext, result.relaunchContext) || result.relaunchContext > most)
       throw UsageError("--relaunch-context requires an integer in [1, " + std::to_string(most) + "]");

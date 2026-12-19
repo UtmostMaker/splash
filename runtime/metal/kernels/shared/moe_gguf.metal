@@ -48,7 +48,7 @@ constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) ||
 // The down pass of the MoE experts (ops/MoE.cpp; kernels/shared/moe.metal groups the rows): projection 2 of the
 // tiles' experts over the intermediate, the routed ones in the chunks of the table at the index after the parameters
 // (metal/abi/MoE.h), times their down scales, into bf16 outputs (moe_gguf_expert_tile).
-template <ushort Rows, uint Shared, ushort Partitions>
+template <ushort Rows, uint Shared, ushort Partitions, ushort ColumnRows = GGUF_COLUMN_ROWS>
 kernel void moe_expert_gguf_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                  device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                                  device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
@@ -59,7 +59,7 @@ kernel void moe_expert_gguf_down(device bfloat *input [[buffer(0)]], device cons
                                  uint simd_lane [[thread_index_in_simdgroup]],
                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
   alignas(16) threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
-  moe_gguf_expert_tile<Rows, Shared, 2, Partitions>(input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks,
+  moe_gguf_expert_tile<Rows, Shared, 2, Partitions, false, ColumnRows>(input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks,
                                         group, simd_lane, simd_group, stage, tl,
                                         [&](ulong o, float v) { output[o] = bfloat(v); }, moe_formats<2>(),
                                         kMoeColumnTiles);
@@ -75,6 +75,7 @@ template [[host_name("moe_expert_gguf_m8_down_s2")]] kernel MoeExpertGgufKernel 
 template [[host_name("moe_expert_gguf_m16_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 2, 1>;
 template [[host_name("moe_expert_gguf_m32_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 2, 1>;
 template [[host_name("moe_expert_gguf_m8_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 0, 1>;
+template [[host_name("moe_expert_gguf_m8_batch_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 0, 1, 8>;
 template [[host_name("moe_expert_gguf_m16_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 0, 1>;
 template [[host_name("moe_expert_gguf_m32_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 0, 1>;
 // The 8-row passes of two K partitions (moe_gguf_expert_tile), decode steps' (ops::MoeConfig::gateUpPartitions, downPartitions).
@@ -87,7 +88,7 @@ template [[host_name("moe_expert_gguf_m64_down")]] kernel MoeExpertGgufKernel mo
 template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 0, 1>;
 
 // Single-projection clamped squared-ReLU up pass (projection 1, scale=16) for NemoChonk MoE.
-template <ushort Rows, uint Shared, ushort Partitions>
+template <ushort Rows, uint Shared, ushort Partitions, ushort ColumnRows = GGUF_COLUMN_ROWS>
 kernel void moe_expert_gguf_up_relu2(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                      device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                                      device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
@@ -98,7 +99,7 @@ kernel void moe_expert_gguf_up_relu2(device bfloat *input [[buffer(0)]], device 
                                      uint simd_lane [[thread_index_in_simdgroup]],
                                      uint simd_group [[simdgroup_index_in_threadgroup]]) {
   alignas(16) threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
-  moe_gguf_expert_tile<Rows, Shared, 1, Partitions>(input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks,
+  moe_gguf_expert_tile<Rows, Shared, 1, Partitions, false, ColumnRows>(input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks,
                                         group, simd_lane, simd_group, stage, tl,
                                         [&](ulong o, float v) {
                                           const float c = 16.0f * precise::tanh(v * (1.0f / 16.0f));
@@ -108,6 +109,7 @@ kernel void moe_expert_gguf_up_relu2(device bfloat *input [[buffer(0)]], device 
                                         moe_formats<2>(), kMoeColumnTiles);
 }
 template [[host_name("moe_expert_gguf_m8_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<8, 0, 1>;
+template [[host_name("moe_expert_gguf_m8_batch_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<8, 0, 1, 8>;
 template [[host_name("moe_expert_gguf_m32_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<32, 0, 1>;
 
 // The gate and up passes in one (ops/MoE.cpp): threadgroup (x, y) runs a gate simdgroup and an up simdgroup on the same

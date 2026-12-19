@@ -31,17 +31,17 @@ struct Planes {
 
 // A threadgroup's memory: the codebook formats' pair table and each simdgroup's parts of the live rows' sums (a
 // one-pass gate/up's of both tensors).
-template <bool GateUp> struct Shared {
+template <bool GateUp, ushort Rows = GGUF_COLUMN_ROWS> struct Shared {
   half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
+  float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][Rows][32];
 };
 
-template <GgufEpilogue Ep, bool GateUp, class Out>
+template <GgufEpilogue Ep, bool GateUp, class Out, ushort Rows>
 inline void project(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
                     device Out *output, device coherent(device) float *partials, device atomic_uint *counters,
                     const GgufColumnParams p, uint tile, uint split, uint sg, uint lane,
-                    threadgroup Shared<GateUp> &shared) {
-  constexpr ushort Rows = GGUF_COLUMN_ROWS, Tensors = GateUp ? 2 : 1;
+                    threadgroup Shared<GateUp, Rows> &shared) {
+  constexpr ushort Tensors = GateUp ? 2 : 1;
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
   // The partition's groups, then the simdgroup's share of them.
   const uint begin = split * groups / p.splits, end = (split + 1) * groups / p.splits;
@@ -168,16 +168,18 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
 #define GGUF_COLUMN_THREAD_ARGS                                                                                \
   uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                    \
       uint lane [[thread_index_in_simdgroup]]
-#define GGUF_COLUMN_PLAIN(Name, Ep, Out)                                                                       \
+#define GGUF_COLUMN_PLAIN(Name, Ep, Out, Rows)                                                                       \
   kernel void Name(GGUF_COLUMN_ARGS, device Out *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),              \
                    constant GgufColumnParams &p [[buffer(7)]], GGUF_COLUMN_THREAD_ARGS) {                      \
-    threadgroup gguf_column::Shared<false> shared;                                                             \
+    threadgroup gguf_column::Shared<false, Rows> shared;                                                       \
     gguf_column::project<Ep, false, Out>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,       \
                                          counters, p, group.x, group.y, sg, lane, shared);                     \
   }
-GGUF_COLUMN_PLAIN(gguf_column_a, EpNone, bfloat)
-GGUF_COLUMN_PLAIN(gguf_column_a_f32, EpNone, float)
-GGUF_COLUMN_PLAIN(gguf_column_l, EpHyperLow, bfloat)
+GGUF_COLUMN_PLAIN(gguf_column_a, EpNone, bfloat, GGUF_COLUMN_ROWS)
+GGUF_COLUMN_PLAIN(gguf_column_a_f32, EpNone, float, GGUF_COLUMN_ROWS)
+GGUF_COLUMN_PLAIN(gguf_column_l, EpHyperLow, bfloat, GGUF_COLUMN_ROWS)
+GGUF_COLUMN_PLAIN(gguf_column_batch, EpNone, bfloat, 8)
+GGUF_COLUMN_PLAIN(gguf_column_batch_f32, EpNone, float, 8)
 kernel void gguf_column_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
                                 device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],
                                 device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),
