@@ -764,12 +764,21 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         const auto *res = dynamic_cast<const NemoStateReservation *>(cap.reservation.get());
         if (!res || res->owner != item.requestId)
           throw std::logic_error("invalid resident state reservation");
-        auto sub = model_.submitChunk(item.inputTokens.subspan(cursor, targetOff - cursor), false, item.pageTable, {}, NEMO_ALLOW_ALL, s.lane);
-        step->gpu += model_.finishChunk(sub).gpuSeconds;
+        while (cursor < targetOff) {
+          const uint32_t stepRows = std::min(targetOff - cursor, kRows);
+          auto sub = model_.submitChunk(item.inputTokens.subspan(cursor, stepRows), false, item.pageTable, {}, NEMO_ALLOW_ALL, s.lane);
+          step->gpu += model_.finishChunk(sub).gpuSeconds;
+          cursor += stepRows;
+        }
         model_.captureState(res->slot->span(), s.lane);
         captured.push_back(std::make_shared<NemoCompositeState>(res->slot, stateFile_, stateStaging_));
-        cursor = targetOff;
         ++capIdx;
+      }
+
+      while (item.tokenCount - cursor > kRows) {
+        auto sub = model_.submitChunk(item.inputTokens.subspan(cursor, kRows), false, item.pageTable, {}, NEMO_ALLOW_ALL, s.lane);
+        step->gpu += model_.finishChunk(sub).gpuSeconds;
+        cursor += kRows;
       }
 
       const uint32_t remaining = item.tokenCount - cursor;
