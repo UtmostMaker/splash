@@ -106,10 +106,13 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   const uint stride = p.out_stride;
   const uint first = group.x * kPrefillRows, rows = p.rows > first ? p.rows - first : 0;
   const uint origin = group.y * GGUF_TILE_COLUMNS;
+  const ulong tile = ulong(first) * stride + p.out_offset + origin;
+  device Out *out = output + tile;
+  device bfloat *in = Ep == EpNone ? aux : aux + tile;
   prefill_tile<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, stage, tl, simd_lane,
                   simd_group, [&](uint row, uint column, float v) {
-                    const ulong o = ulong(first + row) * stride + p.out_offset + origin + column;
-                    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+                    const uint o = row * stride + column;
+                    out[o] = gguf_epilogue<Ep, Out>(v, in, o);
                   });
 }
 #define GGUF_PREFILL_MMA_BUFFERS(Out)                                                                              \
