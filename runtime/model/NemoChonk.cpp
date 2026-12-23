@@ -1,11 +1,13 @@
 #include "model/NemoChonk.hpp"
 
 #include "StderrLine.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/NemoChonk.h"
 #include "metal/abi/QuantFormat.h"
 #include "model/Bfloat16.hpp"
+#include "model/DraftCheckpoint.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
@@ -13,6 +15,8 @@
 #include "model/Model.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/ResidentOps.hpp"
+#include "ops/RoPE.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -224,30 +228,35 @@ private:
 constexpr uint64_t kGdpBytes = 32ULL * (24ULL * 64ULL * 128ULL * 4ULL + 3ULL * 16896ULL * 4ULL);
 
 uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoKvFormat format,
-                                       bool hasVision, uint32_t lanes, bool hasMtp) noexcept {
+                                       bool hasVision, uint32_t lanes, bool hasMtp, bool hasDFlash) noexcept {
   const uint64_t pages = pageCount(context);
   const uint64_t positions = pages * kv::kPageTokens;
-  const uint64_t kvBytes = pages * (pageBytes(format) + (hasMtp ? mtpPageBytes : 0));
+  const bool useMtp = hasMtp && !hasDFlash;
+  const uint64_t kvBytes = pages * (pageBytes(format) + (useMtp ? mtpPageBytes : 0));
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
   const uint64_t visionBytes = hasVision ? (4000ULL << 20) : 0ULL;
-  const uint64_t snapshot = kGdpBytes + (hasMtp ? 3072 * sizeof(uint16_t) : 0);
+  const uint64_t dflashWindowBytes = hasDFlash ? ops::DraftAttention::contextWindowBytes(3072u) : 0ULL;
+  const uint64_t snapshot = kGdpBytes + (useMtp ? 3072 * sizeof(uint16_t) : 0) + dflashWindowBytes;
   const uint64_t extra = lanes > 1 ? snapshot + pages * sizeof(uint32_t) + 2 * vocabulary * sizeof(float) : 0;
-  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + 33 * snapshot + extra + kvBytes + scoreBytes + visionBytes;
+  const uint64_t dflashExtra = hasDFlash ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0ULL;
+  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + 33 * snapshot + extra + kvBytes + scoreBytes + visionBytes +
+         dflashExtra;
 }
 
 uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, NemoKvFormat format,
-                                     bool hasVision, uint32_t lanes, bool hasMtp) noexcept {
+                                     bool hasVision, uint32_t lanes, bool hasMtp, bool hasDFlash) noexcept {
   constexpr std::array<uint32_t, 9> kCandidates{
       1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096};
   const uint64_t targetBudget = budgetBytes > kAutoContextReserve ? budgetBytes - kAutoContextReserve : budgetBytes;
   for (uint32_t ctx : kCandidates) {
-    if (requiredBytes(ctx, aneEnabled, format, hasVision, lanes, hasMtp) <= targetBudget) return ctx;
+    if (requiredBytes(ctx, aneEnabled, format, hasVision, lanes, hasMtp, hasDFlash) <= targetBudget) return ctx;
   }
   return 4096;
 }
 
 NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled, NemoKvFormat format,
-                                                   uint32_t maxImagePatches, uint32_t lanes) noexcept {
+                                                   uint32_t maxImagePatches, uint32_t lanes,
+                                                   std::optional<std::filesystem::path> draftDirectory) noexcept {
   NemoChonkOptions opts;
   opts.lanes = lanes;
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
@@ -256,7 +265,8 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
   opts.kvFormat = format;
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
-  opts.enableMtp = !envDisables("SPLASH_NEMO_MTP");
+  opts.draftDirectory = std::move(draftDirectory);
+  opts.enableMtp = !opts.draftDirectory.has_value() && !envDisables("SPLASH_NEMO_MTP");
   return opts;
 }
 
@@ -526,6 +536,8 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
 }
 
 NemoChonkModel::~NemoChonkModel() {
+  dflash_.reset();
+  dflashPlans_.reset();
   lanes_.clear();
   encoder_.reset();
   aneFfn_.reset();
@@ -867,8 +879,43 @@ void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufP
   for (auto &lane : lanes_) lane.gdp.resize(nextGdp);
   gdpVerifySnaps_.resize(nextGdp);
   dsaStates_.resize(nextDsa);
-  loadMtpWeights();
+  if (options_.draftDirectory) {
+    options_.enableMtp = false;
+    loadDFlashWeights();
+  } else {
+    loadMtpWeights();
+  }
   loadVisionWeights();
+}
+
+void NemoChonkModel::loadDFlashWeights() {
+  hasDFlash_ = false;
+  if (!options_.draftDirectory) return;
+  const auto &dir = *options_.draftDirectory;
+  const NemoDraftConfig cfg = readDraftConfig(dir / "config.json");
+  dflashLayout_ = cfg.layout;
+  dflashMaskToken_ = cfg.maskToken;
+  dflashBlockReadoutTaps_ = cfg.blockReadoutTaps;
+  for (uint32_t slot = 0; slot < 4u; ++slot) {
+    const uint32_t blk = dflashLayout_.targetLayers[slot] + 1u;
+    if (blk >= config_.blocks) {
+      throw std::invalid_argument("NemoChonk DFlash2 tap block out of range");
+    }
+    dflashTapBlocks_[slot] = blk;
+  }
+  DraftCheckpointLoader draftLoader(backend_, weightMemory_->storage(), dir, dflashLayout_);
+  dflashWeights_ = loadDFlashDraftWeights(backend_, draftLoader, dflashLayout_);
+  weightBytes_ += dflashWeights_.actualAllocatedBytes;
+  dflashPlans_ = std::make_unique<ops::ExecutionPlans>(backend_.capabilities(), ops::Int8Activations::Off);
+  dflash_ = std::make_unique<DFlashDraft>(dflashWeights_, backend_, *dflashPlans_, lmHead_, ops::DraftVocabulary{},
+                                          ops::LogitFinishValues{0.0f, config_.vocab}, ops::StopTokens{2u});
+  dflashStateTracker_ = std::make_shared<StateAllocationTracker>();
+  hasDFlash_ = true;
+  std::fprintf(stderr, "NemoChonk DFlash2 active: %s (%uL, %uQ/%uKV, block=%u, taps=%u, %.1f MiB)\n",
+               dir.filename().c_str(), dflashLayout_.layers,
+               dflashLayout_.attentionSize / dflashLayout_.attentionHeadDimension, dflashLayout_.kvHeads,
+               dflashLayout_.queryRows, dflashLayout_.convTaps,
+               static_cast<double>(dflashWeights_.actualAllocatedBytes) / (1024.0 * 1024.0));
 }
 
 void NemoChonkModel::loadVisionWeights() {
@@ -1198,6 +1245,69 @@ void NemoChonkModel::allocateStateAndScratch() {
     accountProj(mtp_.sharedDown, true);
   }
 
+  const uint32_t numLanes = options_.lanes;
+  dflashHeadStorageRows_ = lmRows;
+  uint32_t dflashDecodeStorageRows = 0;
+  uint32_t dflashPrefillStorageRows = 0;
+  uint32_t dflashPendingStorageRows = 0;
+  ops::LinearScratchSize dflashDecScratch{};
+  ops::LinearScratchSize dflashPreScratch{};
+  ops::DraftAttentionWorkspace dflashMaxAttnWs{};
+  if (hasDFlash_) {
+    const auto af4g64Shape = [](uint32_t out, uint32_t in) {
+      return ops::Projection(out, in,
+                             ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, out, in, {}, {}, {})}})
+          .shape();
+    };
+    const auto &dl = dflashLayout_;
+    const std::array<ops::ProjectionShape, 6> decodeShapes = {
+        af4g64Shape(dl.dynamicSize, dl.hiddenSize),   af4g64Shape(dl.qkvSize, dl.hiddenSize),
+        af4g64Shape(dl.hiddenSize, dl.attentionSize), af4g64Shape(dl.intermediateSize, dl.hiddenSize),
+        af4g64Shape(dl.hiddenSize, dl.intermediateSize), af4g64Shape(dl.selectorRank, dl.hiddenSize)};
+    const std::array<ops::ProjectionShape, 2> contextShapes = {
+        af4g64Shape(dl.hiddenSize, dl.targetHiddenSize()), af4g64Shape(dl.contextKvSize(), dl.hiddenSize)};
+    const uint32_t qRows = dl.queryRows;
+    dflashDecodeStorageRows = numLanes * qRows;
+    dflashHeadStorageRows_ = std::max(lmRows, numLanes * SPLASH_DRAFT_QUERY_ROWS);
+    for (uint32_t l = 1; l <= numLanes; ++l) {
+      const uint32_t layerRows = l * qRows;
+      const uint32_t headRows = l * SPLASH_DRAFT_QUERY_ROWS;
+      dflashHeadStorageRows_ =
+          std::max(dflashHeadStorageRows_, dflashPlans_->decodeLinear().storageRows(headRows, lmSh));
+      dflashDecodeStorageRows = std::max(dflashDecodeStorageRows, dflashHeadStorageRows_);
+      for (size_t s = 0; s < decodeShapes.size(); ++s) {
+        const uint32_t r = (s + 1 == decodeShapes.size()) ? headRows : layerRows;
+        dflashDecodeStorageRows =
+            std::max(dflashDecodeStorageRows, dflashPlans_->draftLinear().storageRows(r, decodeShapes[s]));
+      }
+      const auto ws = dflashPlans_->draftAttention(dl.attentionShape(), l).workspace();
+      dflashMaxAttnWs.convolutionBytes = std::max(dflashMaxAttnWs.convolutionBytes, ws.convolutionBytes);
+      dflashMaxAttnWs.qkvBytes = std::max(dflashMaxAttnWs.qkvBytes, ws.qkvBytes);
+      dflashMaxAttnWs.groupedQueriesBytes = std::max(dflashMaxAttnWs.groupedQueriesBytes, ws.groupedQueriesBytes);
+      dflashMaxAttnWs.queryKeysBytes = std::max(dflashMaxAttnWs.queryKeysBytes, ws.queryKeysBytes);
+      dflashMaxAttnWs.queryValuesBytes = std::max(dflashMaxAttnWs.queryValuesBytes, ws.queryValuesBytes);
+    }
+    dflashDecScratch.include(dflashPlans_->decodeLinear().scratchSize(lmSh, numLanes * SPLASH_DRAFT_QUERY_ROWS));
+    for (size_t s = 0; s < decodeShapes.size(); ++s) {
+      const uint32_t maxR = (s + 1 == decodeShapes.size()) ? (numLanes * SPLASH_DRAFT_QUERY_ROWS) : (numLanes * qRows);
+      dflashDecScratch.include(dflashPlans_->draftLinear().scratchSize(decodeShapes[s], maxR));
+    }
+    constexpr uint32_t kPrefillBudget = ExecutionLimits::prefillTokenBudget;
+    dflashPrefillStorageRows = kPrefillBudget;
+    for (const auto &sh : contextShapes) {
+      dflashPreScratch.include(dflashPlans_->draftLinear().scratchSize(sh, kPrefillBudget));
+      dflashPrefillStorageRows =
+          std::max(dflashPrefillStorageRows, dflashPlans_->draftLinear().storageRows(kPrefillBudget, sh));
+    }
+    dflashPendingStorageRows = std::max<uint32_t>(numLanes * NEMO_MAX_VERIFY_ROWS, 64u);
+    for (uint32_t r = 1; r <= numLanes * NEMO_MAX_VERIFY_ROWS; ++r) {
+      for (const auto &sh : contextShapes) {
+        dflashPendingStorageRows =
+            std::max(dflashPendingStorageRows, dflashPlans_->draftLinear().storageRows(r, sh));
+      }
+    }
+  }
+
   tokensBuf_ = allocScratch(uint64_t{maxChunk} * sizeof(uint32_t), "nemochonk/tokens");
   for (auto &lane : lanes_) lane.pages = allocScratch(uint64_t{totalPages_} * sizeof(uint32_t), "nemochonk/page-table");
   streams_ = allocScratch(uint64_t{maxChunk} * 3 * config_.hidden * sizeof(float), "nemochonk/streams");
@@ -1206,7 +1316,8 @@ void NemoChonkModel::allocateStateAndScratch() {
   subUpdate_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/sub-update");
   routedOut_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/routed-out");
   lastNormOut_ = allocScratch(uint64_t{std::max(lmRows, 8u)} * config_.hidden * sizeof(uint16_t), "nemochonk/last-norm");
-  logitsF32_ = allocScratch(uint64_t{lmRows} * config_.vocab * sizeof(float), "nemochonk/logits-f32");
+  logitsF32_ = allocScratch(uint64_t{std::max(lmRows, dflashHeadStorageRows_)} * config_.vocab * sizeof(float),
+                            "nemochonk/logits-f32");
   argmaxBuf_ = allocScratch(uint64_t{NEMO_MAX_VERIFY_ROWS} * kArgmaxGroups * sizeof(NemoArgmaxPartial),
                             "nemochonk/argmax");
 
@@ -1274,9 +1385,11 @@ void NemoChonkModel::allocateStateAndScratch() {
   linearScratch_.counters = allocScratch(linSz.counters, "nemochonk/lin-counters");
   std::memset(linearScratch_.counters.contents(), 0, linearScratch_.counters.sizeBytes());
 
-  if (hasMtp_) {
+  if (hasMtp_ || hasDFlash_) {
     prefillReadouts_ = allocScratch(uint64_t{maxStoreRows + lmRows} * config_.hidden * sizeof(uint16_t),
                                     "nemochonk/prefill-readouts");
+  }
+  if (hasMtp_) {
     for (auto &lane : lanes_) lane.prevReadout = allocState(uint64_t{config_.hidden} * sizeof(uint16_t), "nemochonk/prev-readout");
     mtpEmb_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/mtp-emb");
     mtpPair_ = allocScratch(uint64_t{maxStoreRows} * 2u * config_.hidden * sizeof(uint16_t), "nemochonk/mtp-pair");
@@ -1286,6 +1399,115 @@ void NemoChonkModel::allocateStateAndScratch() {
     mtpCacheTokens_ = allocScratch(uint64_t{maxChunk} * sizeof(uint32_t), "nemochonk/mtp-cache-tokens");
     mtpCacheHidden_ = allocScratch(uint64_t{maxChunk} * config_.hidden * sizeof(uint16_t),
                                    "nemochonk/mtp-cache-hidden");
+  }
+  if (hasDFlash_) {
+    const auto allocLinScratch = [&](const ops::LinearScratchSize &sz, const std::string &prefix) {
+      ops::LinearScratch s{};
+      const auto a = [&](uint64_t bytes, const char *suffix) -> metal::MetalBuffer {
+        if (!bytes) return {};
+        metal::MetalBuffer b = allocScratch(bytes, prefix + "-" + suffix);
+        std::memset(b.contents(), 0, bytes);
+        return b;
+      };
+      s.input = a(sz.input, "in");
+      s.sums = a(sz.sums, "sums");
+      s.partials = a(sz.partials, "part");
+      s.counters = a(sz.counters, "cnt");
+      s.rotated = a(sz.rotated, "rot");
+      s.loraDown = a(sz.loraDown, "ld");
+      s.loraRows = a(sz.loraRows, "lr");
+      return s;
+    };
+    const auto &dl = dflashLayout_;
+    const uint64_t ds = dflashDecodeStorageRows;
+    const uint64_t ps = dflashPrefillStorageRows;
+    const uint64_t tapRowBytes = uint64_t{dl.targetHiddenSize()} * sizeof(uint16_t);
+    dflashDecode_.linearScratch = allocLinScratch(dflashDecScratch, "nemochonk/dflash-dec");
+    dflashDecode_.hidden[0] = allocScratch(ds * dl.hiddenSize * 2u, "nemochonk/dflash-h0");
+    dflashDecode_.hidden[1] = allocScratch(ds * dl.hiddenSize * 2u, "nemochonk/dflash-h1");
+    dflashDecode_.normalized = allocScratch(ds * dl.hiddenSize * 2u, "nemochonk/dflash-norm");
+    dflashDecode_.dynamic = allocScratch(ds * dl.dynamicSize * 2u, "nemochonk/dflash-dyn");
+    dflashDecode_.convolved =
+        allocScratch(std::max(dflashMaxAttnWs.convolutionBytes, ds * dl.hiddenSize * 2u), "nemochonk/dflash-conv");
+    dflashDecode_.proposalQkv =
+        allocScratch(std::max(dflashMaxAttnWs.qkvBytes, ds * dl.qkvSize * 2u), "nemochonk/dflash-qkv");
+    dflashDecode_.attention =
+        allocScratch(std::max(dflashMaxAttnWs.groupedQueriesBytes, ds * dl.attentionSize * 2u), "nemochonk/dflash-attn");
+    dflashDecode_.projected = allocScratch(ds * dl.hiddenSize * 2u, "nemochonk/dflash-proj");
+    dflashDecode_.residual = allocScratch(ds * dl.hiddenSize * 2u, "nemochonk/dflash-res");
+    dflashDecode_.intermediate = allocScratch(ds * dl.intermediateSize * 2u, "nemochonk/dflash-inter");
+    dflashDecode_.finalHidden = allocScratch(ds * dl.hiddenSize * 2u, "nemochonk/dflash-final");
+    dflashDecode_.logits = logitsF32_;
+    dflashDecode_.selectorHidden = allocScratch(ds * dl.selectorRank * 2u, "nemochonk/dflash-selh");
+    dflashDecode_.queryKeys = allocScratch(dflashMaxAttnWs.queryKeysBytes, "nemochonk/dflash-qk");
+    dflashDecode_.queryValues = allocScratch(dflashMaxAttnWs.queryValuesBytes, "nemochonk/dflash-qv");
+    const uint64_t decRopeBytes = uint64_t{numLanes} * SPLASH_TARGET_VERIFY_ROWS * SPLASH_DRAFT_ROPE_PAIRS * 4u;
+    dflashDecode_.ropeCos = allocScratch(decRopeBytes, "nemochonk/dflash-dec-cos");
+    dflashDecode_.ropeSin = allocScratch(decRopeBytes, "nemochonk/dflash-dec-sin");
+    const ops::ProjectionShape interSh =
+        ops::Projection(dl.intermediateSize, dl.hiddenSize,
+                        ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, dl.intermediateSize,
+                                                                         dl.hiddenSize, {}, {}, {})}})
+            .shape();
+    const uint64_t gateBytes =
+        std::max(dflashPlans_->gateUpWorkspace(interSh, numLanes * dl.queryRows), ds * dl.intermediateSize * 2u);
+    dflashDecode_.gateScratch = allocScratch(gateBytes, "nemochonk/dflash-gate");
+    dflashDecode_.persistentKeys.resize(dl.layers);
+    dflashDecode_.persistentValues.resize(dl.layers);
+
+    constexpr uint32_t kPrefillBudget = ExecutionLimits::prefillTokenBudget;
+    dflashPrefill_.linearScratch = allocLinScratch(dflashPreScratch, "nemochonk/dflash-pre");
+    dflashPrefill_.projected = allocScratch(ps * dl.hiddenSize * 2u, "nemochonk/dflash-pre-proj");
+    dflashPrefill_.hidden = allocScratch(ps * dl.hiddenSize * 2u, "nemochonk/dflash-pre-hid");
+    dflashPrefill_.contextKv = allocScratch(ps * dl.contextKvSize() * 2u, "nemochonk/dflash-pre-kv");
+    const uint64_t preRopeBytes = uint64_t{kPrefillBudget} * SPLASH_DRAFT_ROPE_PAIRS * 4u;
+    dflashPrefill_.ropeCos = allocScratch(preRopeBytes, "nemochonk/dflash-pre-cos");
+    dflashPrefill_.ropeSin = allocScratch(preRopeBytes, "nemochonk/dflash-pre-sin");
+
+    const uint32_t capRows = std::max<uint32_t>(maxChunk + 128u, dflashPrefillStorageRows);
+    capturedHiddenBuf_ = allocScratch(uint64_t{capRows} * tapRowBytes, "nemochonk/dflash-captured");
+    dflashPendingBuf_ = allocScratch(uint64_t{dflashPendingStorageRows} * tapRowBytes, "nemochonk/dflash-pending");
+    dflashInvFreq_ = allocScratch(uint64_t{SPLASH_DRAFT_ROPE_PAIRS} * 4u, "nemochonk/dflash-invfreq");
+    auto *invPtr = static_cast<float *>(dflashInvFreq_.contents());
+    for (uint32_t dim = 0; dim < SPLASH_DRAFT_ROPE_PAIRS; ++dim) {
+      invPtr[dim] = std::pow(dl.rotaryTheta, -static_cast<float>(dim) / SPLASH_DRAFT_ROPE_PAIRS);
+    }
+    dflashInputTokens_ = allocScratch(uint64_t{numLanes} * dl.queryRows * 4u, "nemochonk/dflash-intok");
+    dflashDraftPositions_ =
+        allocScratch(uint64_t{numLanes} * SPLASH_TARGET_VERIFY_ROWS * 4u, "nemochonk/dflash-pos");
+    dflashContextPositions_ = allocScratch(uint64_t{kPrefillBudget} * 4u, "nemochonk/dflash-ctxpos");
+    dflashLengths_ = allocScratch(sizeof(DraftAttentionBatchParams), "nemochonk/dflash-lengths");
+    dflashPackMeta_ = allocScratch(uint64_t{numLanes} * 16u, "nemochonk/dflash-packmeta");
+
+    const ops::DraftSelectorWorkspace sw = ops::DraftSelector::workspace(numLanes * SPLASH_DRAFT_PROPOSAL_TOKENS);
+    const uint64_t treeRows = uint64_t{numLanes} * SPLASH_TARGET_VERIFY_ROWS;
+    dflashSelector_.logits = logitsF32_;
+    dflashSelector_.partialIds = allocScratch(sw.partialIdsBytes, "nemochonk/dflash-sel-pids");
+    dflashSelector_.partialValues = allocScratch(sw.partialValuesBytes, "nemochonk/dflash-sel-pvals");
+    dflashSelector_.candidates = allocScratch(sw.candidatesBytes, "nemochonk/dflash-sel-cands");
+    dflashSelector_.unary = allocScratch(sw.unaryBytes, "nemochonk/dflash-sel-unary");
+    dflashSelector_.selectorHidden = dflashDecode_.selectorHidden;
+    dflashSelector_.chainTokens =
+        allocScratch(uint64_t{numLanes} * SPLASH_TREE_CHAIN_TOKENS * 4u, "nemochonk/dflash-sel-ctok");
+    dflashSelector_.chainRates = allocScratch(
+        uint64_t{numLanes} * SPLASH_TREE_CHAIN_TOKENS * SPLASH_TREE_AGREEMENTS * 4u, "nemochonk/dflash-sel-crate");
+    dflashSelector_.treeTokens = allocScratch(treeRows * 4u, "nemochonk/dflash-sel-ttok");
+    dflashSelector_.trees = allocScratch(treeRows * sizeof(SplashTreeRow), "nemochonk/dflash-sel-trees");
+    dflashSelector_.treeScores = allocScratch(treeRows * 8u, "nemochonk/dflash-sel-tscores");
+    dflashSelector_.treeSizes = allocScratch(uint64_t{numLanes} * 4u, "nemochonk/dflash-sel-tsizes");
+    dflashSelector_.treeDraws = allocScratch(treeRows * SPLASH_TREE_CHILDREN, "nemochonk/dflash-sel-tdraws");
+    dflashSelector_.treeNext = allocScratch(treeRows * SPLASH_DRAFT_CANDIDATES * 4u, "nemochonk/dflash-sel-tnext");
+    dflashSelector_.treeCaps = allocScratch(treeRows * 4u, "nemochonk/dflash-sel-tcaps");
+
+    for (uint32_t l = 0; l < numLanes; ++l) {
+      lanes_[l].draftRing = std::make_unique<DFlashDraftRing>(
+          backend_, dflashStateTracker_, dl.stateLayout(), "nemochonk/dflash-ring-" + std::to_string(l));
+      lanes_[l].draftWindow = std::make_unique<DFlashContextWindow>(
+          backend_, dflashStateTracker_, dl.stateLayout(), "nemochonk/dflash-win-" + std::to_string(l));
+      lanes_[l].pendingContextHidden =
+          allocScratch(uint64_t{NEMO_MAX_VERIFY_ROWS} * tapRowBytes, "nemochonk/dflash-pend-" + std::to_string(l));
+    }
+    stateBytes_ += dflashStateTracker_->bytes.load(std::memory_order_relaxed);
   }
 }
 
@@ -1409,6 +1631,84 @@ void NemoChonkModel::reset(uint32_t lane) {
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
   state.position = 0;
   state.pending = 0;
+  state.dflashDrafted = 0;
+  state.dflashCommittedInVerify = 0;
+  state.pendingContextStart = 0;
+  state.pendingContextRows = 0;
+  state.needsDraftRebuild = false;
+}
+
+void NemoChonkModel::encodePendingDraftContext(metal::CommandGraph &graph, std::span<const uint32_t> laneIds) const {
+  if (!hasDFlash_) return;
+  const bool precise = dflashPlans_->calibration().simdgroupMma;
+  for (const uint32_t laneIdx : laneIds) {
+    const auto &L = lanes_.at(laneIdx);
+    if (!L.needsDraftRebuild) continue;
+    const uint32_t rows = std::min(L.position, ExecutionLimits::draftContextTokens);
+    if (rows > 0) {
+      const uint32_t startPos = L.position - rows;
+      ops::RoPE::addDraftRangeTables(graph, dflashInvFreq_, dflashPrefill_.ropeCos, dflashPrefill_.ropeSin, rows,
+                                     startPos, ExecutionLimits::prefillTokenBudget, precise);
+      dflash_->addContextRebuild(graph, dflashPrefill_, L.draftWindow->buffer(), L.draftRing->layers(), rows, startPos);
+    }
+    L.needsDraftRebuild = false;
+  }
+  uint32_t totalPending = 0;
+  std::vector<DFlashPrefillSpan> spans;
+  spans.reserve(laneIds.size());
+  const uint64_t tapRowBytes = uint64_t{dflashLayout_.targetHiddenSize()} * sizeof(uint16_t);
+  auto *dstHidden = static_cast<uint8_t *>(dflashPendingBuf_.contents());
+  auto *posPtr = static_cast<uint32_t *>(dflashContextPositions_.contents());
+  for (const uint32_t laneIdx : laneIds) {
+    const auto &L = lanes_.at(laneIdx);
+    if (!L.pendingContextRows) continue;
+    const uint32_t count = L.pendingContextRows;
+    std::memcpy(dstHidden + uint64_t{totalPending} * tapRowBytes, L.pendingContextHidden.contents(),
+                uint64_t{count} * tapRowBytes);
+    for (uint32_t r = 0; r < count; ++r) posPtr[totalPending + r] = L.pendingContextStart + r;
+    spans.push_back({totalPending, count, L.pendingContextStart, L.draftRing->layers(), L.draftWindow->buffer()});
+    totalPending += count;
+    L.pendingContextRows = 0;
+  }
+  if (totalPending > 0) {
+    ops::RoPE::addTables(graph, {}, dflashContextPositions_, {}, dflashInvFreq_, {}, {}, dflashPrefill_.ropeCos,
+                         dflashPrefill_.ropeSin, {.target_rows = 0, .draft_rows = totalPending, .target_scale = 1.0f},
+                         ExecutionLimits::prefillTokenBudget, precise);
+    DFlashPrefillBuffers preBufs = dflashPrefill_;
+    preBufs.capturedTargetHidden = dflashPendingBuf_;
+    dflash_->addContextPrefill(graph, preBufs, totalPending, spans, {});
+  }
+}
+
+void NemoChonkModel::flushPendingDraftContext(uint32_t lane) const {
+  if (!hasDFlash_) return;
+  const auto &L = lanes_.at(lane);
+  if (!L.pendingContextRows && !L.needsDraftRebuild) return;
+  metal::CommandGraph graph(64);
+  encodePendingDraftContext(graph, {&lane, 1});
+  static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
+}
+
+void NemoChonkModel::flushDraftTapRows(uint32_t lane, uint32_t srcRowOffset, uint32_t count,
+                                       uint32_t startPosition) const {
+  if (!hasDFlash_ || !count) return;
+  const auto &L = lanes_.at(lane);
+  const uint64_t tapRowBytes = uint64_t{dflashLayout_.targetHiddenSize()} * sizeof(uint16_t);
+  metal::CommandGraph graph(64);
+  encodePendingDraftContext(graph, {&lane, 1});
+  std::memcpy(dflashPendingBuf_.contents(),
+              static_cast<const uint8_t *>(capturedHiddenBuf_.contents()) + uint64_t{srcRowOffset} * tapRowBytes,
+              uint64_t{count} * tapRowBytes);
+  auto *posPtr = static_cast<uint32_t *>(dflashContextPositions_.contents());
+  for (uint32_t r = 0; r < count; ++r) posPtr[r] = startPosition + r;
+  ops::RoPE::addTables(graph, {}, dflashContextPositions_, {}, dflashInvFreq_, {}, {}, dflashPrefill_.ropeCos,
+                       dflashPrefill_.ropeSin, {.target_rows = 0, .draft_rows = count, .target_scale = 1.0f},
+                       ExecutionLimits::prefillTokenBudget, dflashPlans_->calibration().simdgroupMma);
+  DFlashPrefillBuffers preBufs = dflashPrefill_;
+  preBufs.capturedTargetHidden = dflashPendingBuf_;
+  const DFlashPrefillSpan span{0u, count, startPosition, L.draftRing->layers(), L.draftWindow->buffer()};
+  dflash_->addContextPrefill(graph, preBufs, count, {&span, 1}, {});
+  static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
 }
 
 void NemoChonkModel::dropImages(uint32_t lane) { lanes_.at(lane).images.clear(); }
@@ -1460,6 +1760,9 @@ uint64_t NemoChonkModel::stateSnapshotBytes() const noexcept {
   if (hasMtp_) {
     total += lanes_.front().prevReadout.sizeBytes();
   }
+  if (hasDFlash_) {
+    total += lanes_.front().draftWindow->buffer().sizeBytes();
+  }
   return total;
 }
 
@@ -1469,6 +1772,7 @@ void NemoChonkModel::captureState(std::span<uint8_t> dst, uint32_t lane) const {
   if (dst.size() != expected) {
     throw std::invalid_argument("invalid NemoChonk state snapshot size");
   }
+  if (hasDFlash_) flushPendingDraftContext(lane);
   size_t off = 0;
   for (const GdpState &s : state.gdp) {
     const size_t convBytes = s.convState.sizeBytes();
@@ -1481,6 +1785,11 @@ void NemoChonkModel::captureState(std::span<uint8_t> dst, uint32_t lane) const {
   if (hasMtp_) {
     std::memcpy(dst.data() + off, state.prevReadout.contents(), state.prevReadout.sizeBytes());
     off += state.prevReadout.sizeBytes();
+  }
+  if (hasDFlash_) {
+    const auto &win = state.draftWindow->buffer();
+    std::memcpy(dst.data() + off, win.contents(), win.sizeBytes());
+    off += win.sizeBytes();
   }
   if (off != expected) {
     throw std::logic_error("NemoChonk state capture byte count mismatch");
@@ -1504,6 +1813,14 @@ void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> sr
   }
   if (hasMtp_) {
     std::memcpy(state.prevReadout.contents(), src.data() + off, state.prevReadout.sizeBytes());
+    off += state.prevReadout.sizeBytes();
+  }
+  if (hasDFlash_) {
+    const auto &win = state.draftWindow->buffer();
+    std::memcpy(win.contents(), src.data() + off, win.sizeBytes());
+    state.pendingContextRows = 0;
+    state.dflashCommittedInVerify = 0;
+    state.needsDraftRebuild = boundary > 0;
   }
   state.position = boundary;
   state.pending = 0;
@@ -1769,6 +2086,15 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
 
   // 2. Run all 40 layers with fused wide-residual write+read boundaries and optional ANE mixer/FFN offload.
   for (uint32_t il = 0; il < config_.blocks; ++il) {
+    if (hasDFlash_) {
+      for (uint32_t slot = 0; slot < 4u; ++slot) {
+        if (il == dflashTapBlocks_[slot]) {
+          ops::RowCopy::add(graph, normOut_, {0u, H, 0u}, capturedHiddenBuf_,
+                            {0u, dflashLayout_.targetHiddenSize(), slot * H}, rows, H);
+          break;
+        }
+      }
+    }
     const LayerWeights &l = layers_[il];
     const bool aneLayer = useAneMixer && aneMixer_->offloadsLayer(il);
     bool shortcutMoeRan = false;
@@ -1902,12 +2228,16 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
                                          nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
                                          nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm, shortcutOut_,
                                          NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, hasAdd});
-    } else if (computeLogits || (!verifyMode && hasMtp_)) {
-      if ((logitRows == rows && rows > 1) || (!verifyMode && hasMtp_)) {
+    } else if (computeLogits || (!verifyMode && (hasMtp_ || hasDFlash_)) || hasDFlash_) {
+      if ((logitRows == rows && rows > 1) || (!verifyMode && (hasMtp_ || hasDFlash_)) || hasDFlash_) {
         ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix,
                                            l.hcFfnWrite, hcHeadRead_, outputNorm_, readoutDst, hcHeadRead_,
                                            outputNorm_, readoutDst,
                                            NemoWideReadParams{rows, H, config_.rmsEps, 0u, hasAdd});
+        if (hasDFlash_) {
+          ops::RowCopy::add(graph, readoutDst, {0u, H, 0u}, capturedHiddenBuf_,
+                            {0u, dflashLayout_.targetHiddenSize(), 4u * H}, rows, H);
+        }
       } else {
         const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
         const uint64_t lastUpdOff = uint64_t{rows - 1} * H * sizeof(uint16_t);
@@ -1925,7 +2255,7 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
   // 3. LM head + GPU argmax (final row for normal chunk, or all rows for verify).
   if (computeLogits) {
     metal::MetalBuffer headIn = readoutDst;
-    if (logitRows == 1 && !verifyMode && hasMtp_ && rows > 1u) {
+    if (logitRows == 1 && !verifyMode && (hasMtp_ || hasDFlash_) && rows > 1u) {
       const uint32_t lmDecRows = std::max(1u, linearDecode_.storageRows(1, lmHead_.shape()));
       headIn = backend_.view(readoutDst, uint64_t{rows - 1u} * H * sizeof(uint16_t),
                              uint64_t{lmDecRows} * H * sizeof(uint16_t));
@@ -1973,12 +2303,30 @@ NemoPendingCommand NemoChonkModel::submitForward(std::span<const uint32_t> token
   const bool useAneFfn = !verifyMode && aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
   metal::CommandGraph graph((useAneMixer || useAneFfn) ? 2048 : 1024);
   const uint32_t H = config_.hidden;
-  const metal::MetalBuffer &readoutDst = (!verifyMode && hasMtp_) ? prefillReadouts_ : lastNormOut_;
+  const metal::MetalBuffer &readoutDst = (!verifyMode && (hasMtp_ || hasDFlash_)) ? prefillReadouts_ : lastNormOut_;
 
   try {
+    if (hasDFlash_) encodePendingDraftContext(graph, {&lane, 1});
     addTargetForward(graph, rows, computeLogits, logitRows, argmaxAllowMasks, verifyMode, useAneMixer, useAneFfn,
                      readoutDst, {&range, 1});
-    if (hasMtp_ && range.position + rows > 1u) {
+    if (hasDFlash_ && !verifyMode) {
+      const uint32_t need = std::min(rows, ExecutionLimits::draftContextTokens);
+      if (need > 0) {
+        const uint32_t skip = rows - need;
+        const uint32_t startPos = range.position + skip;
+        const uint64_t tapRowBytes = uint64_t{dflashLayout_.targetHiddenSize()} * sizeof(uint16_t);
+        const uint64_t srcOffset = uint64_t{skip} * tapRowBytes;
+        ops::RoPE::addDraftRangeTables(graph, dflashInvFreq_, dflashPrefill_.ropeCos, dflashPrefill_.ropeSin, need,
+                                       startPos, ExecutionLimits::prefillTokenBudget,
+                                       dflashPlans_->calibration().simdgroupMma);
+        DFlashPrefillBuffers preBufs = dflashPrefill_;
+        preBufs.capturedTargetHidden =
+            backend_.view(capturedHiddenBuf_, srcOffset, capturedHiddenBuf_.sizeBytes() - srcOffset);
+        const DFlashPrefillSpan span{0u, need, startPos, lanes_[lane].draftRing->layers(),
+                                     lanes_[lane].draftWindow->buffer()};
+        dflash_->addContextPrefill(graph, preBufs, need, {&span, 1}, {});
+      }
+    } else if (hasMtp_ && range.position + rows > 1u) {
       const uint32_t skip = (range.position == 0u) ? 1u : 0u;
       const uint32_t syncCount = rows - skip;
       ops::resident::addPackMtpCache(graph, tokensBuf_, readoutDst, lanes_.at(lane).prevReadout, mtpCacheTokens_, mtpCacheHidden_,
@@ -2029,9 +2377,11 @@ NemoPendingCommand NemoChonkModel::submitDecode(std::span<const NemoDecodeLane> 
     const auto &in = batch[i];
     const uint32_t pos = position(in.lane);
     if (in.tokens.empty() || in.tokens.size() > NEMO_MAX_VERIFY_ROWS || in.mtpDepth > 3 ||
-        (in.mtpDepth && (!hasMtp_ || !pos || in.tokens.size() != 1)))
+        in.dflashDepth > SPLASH_DRAFT_PROPOSAL_TOKENS || (in.mtpDepth && in.dflashDepth) ||
+        (in.mtpDepth && (!hasMtp_ || !pos || in.tokens.size() != 1)) ||
+        (in.dflashDepth && (!hasDFlash_ || !pos || in.tokens.size() != 1)))
       throw std::invalid_argument("invalid resident draft");
-    const uint32_t count = static_cast<uint32_t>(in.tokens.size()) + in.mtpDepth;
+    const uint32_t count = static_cast<uint32_t>(in.tokens.size()) + in.mtpDepth + in.dflashDepth;
     if (cmd.rows + count > std::min(options_.maxChunkRows, NEMO_MAX_VERIFY_ROWS) ||
         pos + count > options_.maxSeqLen)
       throw std::invalid_argument("resident decode exceeds capacity");
@@ -2039,6 +2389,8 @@ NemoPendingCommand NemoChonkModel::submitDecode(std::span<const NemoDecodeLane> 
       if (token >= config_.vocab) throw std::invalid_argument("invalid resident token");
     stagePages(in.lane, count, in.pages);
     cmd.ranges[i] = {in.lane, cmd.rows, count, pos};
+    lanes_[in.lane].dflashDrafted = in.dflashDepth;
+    lanes_[in.lane].dflashCommittedInVerify = 0;
     std::copy(in.tokens.begin(), in.tokens.end(), tokens + cmd.rows);
     std::fill_n(masks.begin() + cmd.rows, count, in.allowMask);
     cmd.rows += count;
@@ -2058,6 +2410,74 @@ NemoPendingCommand NemoChonkModel::submitDecode(std::span<const NemoDecodeLane> 
   }
 
   metal::CommandGraph graph(cmd.width == 1 ? 1024 : 1536);
+  if (hasDFlash_) {
+    std::array<uint32_t, maxLanes> laneIds{};
+    for (uint32_t i = 0; i < cmd.width; ++i) laneIds[i] = batch[i].lane;
+    encodePendingDraftContext(graph, {laneIds.data(), cmd.width});
+  }
+
+  std::array<uint32_t, maxLanes> dflashOrder{};
+  uint32_t dflashP = 0;
+  for (uint32_t i = 0; i < cmd.width; ++i)
+    if (batch[i].dflashDepth > 0u) dflashOrder[dflashP++] = i;
+
+  if (dflashP > 0u) {
+    const uint32_t qRows = dflashLayout_.queryRows;
+    auto *inTokPtr = static_cast<uint32_t *>(dflashInputTokens_.contents());
+    auto *posPtr = static_cast<uint32_t *>(dflashDraftPositions_.contents());
+    auto *metaPtr = static_cast<uint32_t *>(dflashPackMeta_.contents());
+    std::array<uint32_t, ExecutionLimits::maximumBatchWidth> cacheLengths{};
+    std::array<ops::DraftTreeLane, ExecutionLimits::maximumBatchWidth> trees{};
+    for (uint32_t p = 0; p < dflashP; ++p) {
+      const uint32_t bi = dflashOrder[p];
+      const auto &in = batch[bi];
+      const auto &r = cmd.ranges[bi];
+      auto &L = lanes_[in.lane];
+      L.predSlot = p;
+      const uint32_t anchor = in.tokens[0];
+      inTokPtr[p * qRows] = anchor;
+      for (uint32_t k = 1; k < qRows; ++k) inTokPtr[p * qRows + k] = dflashMaskToken_;
+      for (uint32_t k = 0; k < qRows; ++k) posPtr[p * SPLASH_TARGET_VERIFY_ROWS + k] = r.position + k;
+      for (uint32_t k = qRows; k < SPLASH_TARGET_VERIFY_ROWS; ++k) posPtr[p * SPLASH_TARGET_VERIFY_ROWS + k] = r.position;
+      cacheLengths[p] = r.position;
+      trees[p] = {.anchor = anchor,
+                  .depth = in.dflashDepth,
+                  .chain = 0,
+                  .children = 1,
+                  .calibration = {},
+                  .temperature = in.draftTemperature,
+                  .noise = in.draftSeed};
+      metaPtr[p * 4u + 0u] = r.offset;
+      metaPtr[p * 4u + 1u] = in.dflashDepth;
+      metaPtr[p * 4u + 2u] = SPLASH_TARGET_VERIFY_ROWS;
+      metaPtr[p * 4u + 3u] = 0u;
+      for (uint32_t layer = 0; layer < dflashLayout_.layers; ++layer) {
+        dflashDecode_.persistentKeys[layer][p] = L.draftRing->layers()[layer].keys;
+        dflashDecode_.persistentValues[layer][p] = L.draftRing->layers()[layer].values;
+      }
+    }
+    for (uint32_t p = dflashP; p < ExecutionLimits::maximumBatchWidth; ++p) {
+      for (uint32_t layer = 0; layer < dflashLayout_.layers; ++layer) {
+        dflashDecode_.persistentKeys[layer][p] = lanes_[0].draftRing->layers()[layer].keys;
+        dflashDecode_.persistentValues[layer][p] = lanes_[0].draftRing->layers()[layer].values;
+      }
+    }
+    ops::RoPE::addTables(graph, {}, dflashDraftPositions_, {}, dflashInvFreq_, {}, {}, dflashDecode_.ropeCos,
+                         dflashDecode_.ropeSin,
+                         {.target_rows = 0, .draft_rows = dflashP * SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
+                         options_.lanes * SPLASH_TARGET_VERIFY_ROWS, dflashPlans_->calibration().simdgroupMma);
+    ops::Embedding::add(graph, dflashInputTokens_, tokenEmbd_, dflashDecode_.hidden[0], dflashP * qRows);
+    dflash_->addMaskRows(graph, dflashDecode_.hidden[0], dflashP);
+    ops::DraftAttention::writeLengths(dflashLengths_, {cacheLengths.data(), dflashP},
+                                      dflashPlans_->draftAttention(dflashLayout_.attentionShape(), dflashP));
+    dflash_->addLayers(graph, dflashDecode_, dflashP, dflashLengths_);
+    const DFlashDraftStep dStep{{cacheLengths.data(), dflashP}, {trees.data(), dflashP}, ops::DraftVocabulary{}};
+    dflash_->addHead(graph, dflashDecode_, dStep);
+    dflash_->addSelection(graph, dflashSelector_, dStep);
+    ops::resident::addPackDFlashVerifyIds(graph, dflashSelector_.treeTokens, dflashSelector_.treeSizes,
+                                          dflashPackMeta_, tokensBuf_, dflashP);
+  }
+
   // Longest draft first so surviving MTP rows remain a contiguous prefix.
   std::array<uint32_t, 2> order{0, 1};
   if (cmd.width == 2 && batch[1].mtpDepth > batch[0].mtpDepth) std::swap(order[0], order[1]);
@@ -2085,7 +2505,8 @@ NemoPendingCommand NemoChonkModel::submitDecode(std::span<const NemoDecodeLane> 
   }
 
   cmd.verify = cmd.rows > cmd.width;
-  const auto &readouts = !cmd.verify && hasMtp_ ? prefillReadouts_ : lastNormOut_;
+  cmd.isDecode = true;
+  const auto &readouts = !cmd.verify && (hasMtp_ || hasDFlash_) ? prefillReadouts_ : lastNormOut_;
   addTargetForward(graph, cmd.rows, true, cmd.rows, {masks.data(), cmd.rows}, cmd.verify, false, false,
                    readouts, {cmd.ranges.data(), cmd.width});
 
@@ -2127,6 +2548,13 @@ NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
       const auto *src = static_cast<const uint8_t *>(prefillReadouts_.contents());
       std::memcpy(state.prevReadout.contents(), src + size_t{r.offset + r.count - 1u} * rowBytes, rowBytes);
     }
+    if (hasDFlash_ && pending.isDecode) {
+      const size_t tapRowBytes = size_t{dflashLayout_.targetHiddenSize()} * sizeof(uint16_t);
+      const auto *srcTap = static_cast<const uint8_t *>(capturedHiddenBuf_.contents()) + size_t{r.offset} * tapRowBytes;
+      std::memcpy(state.pendingContextHidden.contents(), srcTap, size_t{r.count} * tapRowBytes);
+      state.pendingContextStart = state.position;
+      state.pendingContextRows = r.count;
+    }
     state.position += r.count;
   }
   return {t.gpuSeconds, t.wallSeconds};
@@ -2147,23 +2575,35 @@ void NemoChonkModel::captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst
   if (rowIndex >= state.pending || dst.size() != stateSnapshotBytes()) {
     throw std::invalid_argument("invalid NemoChonk verify capture slot");
   }
-  rowIndex += state.offset;
+  const uint32_t physRow = state.offset + rowIndex;
   size_t off = 0;
   for (size_t i = 0; i < state.gdp.size(); ++i) {
     const size_t convBytes = state.gdp[i].convState.sizeBytes();
     const auto *convBase = static_cast<const uint8_t *>(gdpVerifySnaps_[i].convSnaps.contents());
-    std::memcpy(dst.data() + off, convBase + size_t{rowIndex} * convBytes, convBytes);
+    std::memcpy(dst.data() + off, convBase + size_t{physRow} * convBytes, convBytes);
     off += convBytes;
     const size_t ssmBytes = state.gdp[i].ssmState.sizeBytes();
     const auto *ssmBase = static_cast<const uint8_t *>(gdpVerifySnaps_[i].ssmSnaps.contents());
-    std::memcpy(dst.data() + off, ssmBase + size_t{rowIndex} * ssmBytes, ssmBytes);
+    std::memcpy(dst.data() + off, ssmBase + size_t{physRow} * ssmBytes, ssmBytes);
     off += ssmBytes;
   }
   if (hasMtp_) {
     const size_t rowBytes = state.prevReadout.sizeBytes();
     const auto *src = static_cast<const uint8_t *>(lastNormOut_.contents());
-    std::memcpy(dst.data() + off, src + size_t{rowIndex} * rowBytes, rowBytes);
+    std::memcpy(dst.data() + off, src + size_t{physRow} * rowBytes, rowBytes);
     off += rowBytes;
+  }
+  if (hasDFlash_) {
+    const uint32_t wantCommitted = rowIndex + 1u;
+    if (wantCommitted > state.dflashCommittedInVerify) {
+      flushDraftTapRows(lane, state.offset + state.dflashCommittedInVerify,
+                        wantCommitted - state.dflashCommittedInVerify,
+                        state.position + state.dflashCommittedInVerify);
+      state.dflashCommittedInVerify = wantCommitted;
+    }
+    const auto &win = state.draftWindow->buffer();
+    std::memcpy(dst.data() + off, win.contents(), win.sizeBytes());
+    off += win.sizeBytes();
   }
 }
 
@@ -2187,9 +2627,41 @@ void NemoChonkModel::commitVerify(uint32_t acceptedRows, uint32_t lane) {
       const auto *src = static_cast<const uint8_t *>(lastNormOut_.contents());
       std::memcpy(state.prevReadout.contents(), src + slot * rowBytes, rowBytes);
     }
+    if (hasDFlash_) {
+      if (acceptedRows > state.dflashCommittedInVerify) {
+        const uint32_t rem = acceptedRows - state.dflashCommittedInVerify;
+        const size_t tapRowBytes = size_t{dflashLayout_.targetHiddenSize()} * sizeof(uint16_t);
+        const auto *srcTap = static_cast<const uint8_t *>(capturedHiddenBuf_.contents()) +
+                             size_t{state.offset + state.dflashCommittedInVerify} * tapRowBytes;
+        std::memcpy(state.pendingContextHidden.contents(), srcTap, size_t{rem} * tapRowBytes);
+        state.pendingContextStart = state.position + state.dflashCommittedInVerify;
+        state.pendingContextRows = rem;
+      }
+      state.dflashCommittedInVerify = 0;
+    }
     state.position += acceptedRows;
   }
   state.pending = 0;
+  state.dflashDrafted = 0;
+}
+
+uint32_t NemoChonkModel::dflashProposalCount(uint32_t lane) const {
+  const auto &state = lanes_.at(lane);
+  if (!hasDFlash_ || !state.dflashDrafted || !state.pending) return 0u;
+  const uint32_t size = static_cast<const uint32_t *>(dflashSelector_.treeSizes.contents())[state.predSlot];
+  return size > 1u ? std::min<uint32_t>(state.dflashDrafted, size - 1u) : 0u;
+}
+
+NemoDFlashProposalDist NemoChonkModel::dflashProposalDist(uint32_t index, uint32_t lane) const {
+  const auto &state = lanes_.at(lane);
+  if (!hasDFlash_ || index >= state.dflashDrafted) throw std::out_of_range("dflash proposal index");
+  const uint32_t token = static_cast<const uint32_t *>(dflashSelector_.treeTokens.contents())
+      [uint64_t{state.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index + 1u];
+  const auto *cands = static_cast<const uint32_t *>(dflashSelector_.candidates.contents()) +
+                      (uint64_t{state.predSlot} * SPLASH_DRAFT_PROPOSAL_TOKENS + index) * SPLASH_DRAFT_CANDIDATES;
+  const auto *probs = static_cast<const float *>(dflashSelector_.treeNext.contents()) +
+                      (uint64_t{state.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index) * SPLASH_DRAFT_CANDIDATES;
+  return {token, {cands, SPLASH_DRAFT_CANDIDATES}, {probs, SPLASH_DRAFT_CANDIDATES}};
 }
 
 uint32_t NemoChonkModel::draftedToken(uint32_t index, uint32_t lane) const {

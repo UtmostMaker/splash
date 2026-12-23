@@ -152,7 +152,8 @@ private:
   bool reported_ = false;
 };
 
-std::string residentCacheNamespace(const std::filesystem::path &targetDir, bool kvFp8, bool hasMtp) {
+std::string residentCacheNamespace(const std::filesystem::path &targetDir, bool kvFp8, bool hasMtp,
+                                   bool externalDraft) {
   std::vector<std::string> items;
   std::error_code ec;
   for (const auto &entry : std::filesystem::directory_iterator(targetDir, ec)) {
@@ -164,7 +165,7 @@ std::string residentCacheNamespace(const std::filesystem::path &targetDir, bool 
   std::sort(items.begin(), items.end());
   std::string key = "splash-resident-ssd-v1\n";
   key += kvFp8 ? "fp8\n" : "bf16\n";
-  key += hasMtp ? "mtp\n" : "no-mtp\n";
+  key += externalDraft ? "ext-draft\n" : (hasMtp ? "mtp\n" : "no-mtp\n");
   for (const std::string &item : items) {
     key += item;
     key += '\n';
@@ -608,18 +609,25 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                                          resources.maximumMemoryBytes, physical);
   const bool aneEnabled = ResidentModel::aneRequested(resources.aneFfn.enabled);
   const bool kvFp8 = resources.residentKvFp8;
-  const bool hasMtp = ResidentModel::expectsMtp(resources.modelRoot / "target");
+  std::error_code draftErr;
+  const auto draftPath = resources.modelRoot / "draft";
+  const std::optional<std::filesystem::path> draftDir =
+      std::filesystem::is_directory(draftPath, draftErr) ? std::optional{draftPath} : std::nullopt;
+  const bool externalDraft = draftDir.has_value();
+  const bool hasMtp = !externalDraft && ResidentModel::expectsMtp(resources.modelRoot / "target");
   std::error_code visionErr;
   const bool hasVision = std::filesystem::is_regular_file(resources.modelRoot / "vision/mmproj.gguf", visionErr);
   const uint32_t context =
-      core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled, kvFp8, hasVision, resources.lanes, hasMtp);
+      core.maxContext ? core.maxContext
+                      : ResidentModel::autoContext(limit, aneEnabled, kvFp8, hasVision, resources.lanes, hasMtp,
+                                                   externalDraft);
   core.maxContext = context;
   core.maxImagePatches =
       hasVision ? std::min(resources.maximumImagePatches, ResidentModel::defaultImagePatches) : 0u;
   core.imagePatchPixels = hasVision ? ResidentModel::imagePatchPixels : ops::kImagePatchPixels;
   logLine("Resident target: " + std::to_string(resources.lanes) + " lanes, context " + std::to_string(context) + " tokens, KV " +
           (kvFp8 ? "fp8" : "bf16") + ", Neural Engine " + (aneEnabled ? "on" : "off") +
-          (hasVision ? ", vision on" : ""));
+          (hasVision ? ", vision on" : "") + (externalDraft ? ", external draft on" : (hasMtp ? ", MTP on" : "")));
 
   MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
                           EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, 0);
@@ -629,10 +637,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled, kvFp8, hasVision, resources.lanes, hasMtp);
+    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled, kvFp8, hasVision, resources.lanes, hasMtp,
+                                                    externalDraft);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled, kvFp8,
-                                               core.maxImagePatches, resources.lanes);
+                                               core.maxImagePatches, resources.lanes, draftDir);
     });
     if (!result) {
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -659,7 +668,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     if (resources.persistentCache && !resources.cacheRoot.empty()) {
       try {
         const std::string cacheNs =
-            residentCacheNamespace(resources.modelRoot / "target", kvFp8, target->hasMtp());
+            residentCacheNamespace(resources.modelRoot / "target", kvFp8, target->hasMtp(), target->hasExternalDraft());
         const bool madeRoot = !std::filesystem::exists(resources.cacheRoot);
         cacheDir = engine::CacheDirectory::open(resources.cacheRoot, cacheNs, std::chrono::seconds(20),
                                                 resources.cancelled);

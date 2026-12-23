@@ -1716,9 +1716,10 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             std::optional<gguf::WeightModes> *weights) {
   @autoreleasepool {
     if (targetFormat == "mistral") {
-      if (draft || (visionFormat != "none" && visionFormat != "gguf") || !targetHeaders)
-        throw std::invalid_argument("expected a resident Mistral GGUF target without an external draft");
+      if ((visionFormat != "none" && visionFormat != "gguf") || !targetHeaders)
+        throw std::invalid_argument("expected a resident Mistral GGUF target");
       NemoChonkModel::inspect(*targetHeaders);
+      if (draft) NemoChonkModel::inspectDraft(*draft);
       return NemoChonkModel::family;
     }
     NSDictionary *target = readObject(config, "upstream model config");
@@ -1776,5 +1777,160 @@ void checkVisionSource(std::string_view targetFormat, std::string_view visionFor
 }
 
 std::span<const std::string_view> visionTensorPrefixes() noexcept { return vision::kCheckpointPrefixes; }
+
+NemoDraftConfig NemoChonkModel::readDraftConfig(const std::filesystem::path &configPath) {
+  @autoreleasepool {
+    NSDictionary *d = readObject(configPath, "DFlash2 draft config");
+    auto reqObj = [](NSDictionary *dict, NSString *key, const char *label) -> NSDictionary * {
+      id v = dict[key];
+      if (![v isKindOfClass:NSDictionary.class])
+        throw std::invalid_argument(std::string("missing or invalid ") + label);
+      return v;
+    };
+    auto reqArr = [](NSDictionary *dict, NSString *key, const char *label) -> NSArray * {
+      id v = dict[key];
+      if (![v isKindOfClass:NSArray.class])
+        throw std::invalid_argument(std::string("missing or invalid ") + label);
+      return v;
+    };
+    auto reqWhole = [](id v, const char *label) -> uint32_t {
+      if (![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID())
+        throw std::invalid_argument(std::string("invalid integer ") + label);
+      const double x = [v doubleValue];
+      if (!std::isfinite(x) || x < 0 || x != std::floor(x) || x > UINT32_MAX)
+        throw std::invalid_argument(std::string("out-of-range integer ") + label);
+      return static_cast<uint32_t>(x);
+    };
+    auto reqBool = [](NSDictionary *dict, NSString *key, const char *label) -> bool {
+      id v = dict[key];
+      if (![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID())
+        throw std::invalid_argument(std::string("missing or invalid boolean ") + label);
+      return [v boolValue];
+    };
+    auto checkOptBool = [&](NSDictionary *dict, NSString *key, bool want, const char *label) {
+      id v = dict[key];
+      if (!v || v == [NSNull null]) return;
+      if (reqBool(dict, key, label) != want) throw std::invalid_argument(std::string("unsupported ") + label);
+    };
+
+    NSArray *arch = reqArr(d, @"architectures", "draft architectures");
+    if (arch.count != 1 || ![arch[0] isEqual:@"DFlash2DraftModel"])
+      throw std::invalid_argument("draft is not a DFlash2DraftModel");
+    constexpr uint32_t kHidden = 3072u;
+    constexpr uint32_t kBlocks = 40u;
+    const uint32_t slidingWindow = reqWhole(d[@"sliding_window"], "draft sliding_window");
+    if (reqWhole(d[@"hidden_size"], "draft hidden_size") != kHidden ||
+        reqWhole(d[@"vocab_size"], "draft vocab_size") != NemoChonkModel::vocabulary ||
+        reqWhole(d[@"head_dim"], "draft head_dim") != SPLASH_DRAFT_HEAD_DIMENSION ||
+        (slidingWindow != ExecutionLimits::draftContextTokens && slidingWindow != 4096u))
+      throw std::invalid_argument("draft geometry does not match NemoChonk");
+    if (![d[@"hidden_act"] isEqual:@"silu"] || reqBool(d, @"attention_bias", "draft attention_bias") ||
+        reqBool(d, @"tie_word_embeddings", "draft tie_word_embeddings"))
+      throw std::invalid_argument("unsupported draft activation, bias, or embedding tying");
+    id epsObj = d[@"rms_norm_eps"];
+    if (![epsObj isKindOfClass:NSNumber.class] || std::fabs([epsObj doubleValue] - SPLASH_RMS_EPSILON) > 1e-12)
+      throw std::invalid_argument("draft rms_norm_eps must be 1e-6");
+    checkOptBool(d, @"attention_sink_bias", false, "draft attention_sink_bias");
+    checkOptBool(d, @"use_gemma_norm", false, "draft use_gemma_norm");
+    checkOptBool(d, @"has_embed_tokens", false, "draft has_embed_tokens");
+    checkOptBool(d, @"rope_is_neox_style", true, "draft rope_is_neox_style");
+    checkOptBool(d, @"is_neox_style", true, "draft is_neox_style");
+    if (d[@"draft_vocab_size"] && d[@"draft_vocab_size"] != [NSNull null] &&
+        reqWhole(d[@"draft_vocab_size"], "draft_vocab_size") != NemoChonkModel::vocabulary)
+      throw std::invalid_argument("draft_vocab_size must match NemoChonk vocabulary");
+    std::optional<uint32_t> numTargetLayers;
+    if (d[@"num_target_layers"] && d[@"num_target_layers"] != [NSNull null]) {
+      numTargetLayers = reqWhole(d[@"num_target_layers"], "num_target_layers");
+      if (*numTargetLayers != kBlocks)
+        throw std::invalid_argument("draft num_target_layers must be 40 for NemoChonk GGUF");
+    }
+
+    NSDictionary *rope = reqObj(d, @"rope_parameters", "draft rope_parameters");
+    if (![rope[@"rope_type"] isEqual:@"default"])
+      throw std::invalid_argument("draft rope_parameters.rope_type must be default");
+    id thetaObj = rope[@"rope_theta"];
+    if (![thetaObj isKindOfClass:NSNumber.class] || !std::isfinite([thetaObj doubleValue]) ||
+        [thetaObj doubleValue] <= 0.0)
+      throw std::invalid_argument("draft rope_theta must be positive");
+    const float theta = [thetaObj floatValue];
+    checkOptBool(rope, @"use_fope", false, "draft rope_parameters.use_fope");
+
+    NSDictionary *fc = reqObj(d, @"dflash_config", "draft dflash_config");
+    if (fc[@"num_target_layers"] && fc[@"num_target_layers"] != [NSNull null]) {
+      const uint32_t fcLayers = reqWhole(fc[@"num_target_layers"], "dflash_config.num_target_layers");
+      if (fcLayers != kBlocks || (numTargetLayers && *numTargetLayers != fcLayers))
+        throw std::invalid_argument("dflash_config.num_target_layers must be 40 for NemoChonk GGUF");
+      numTargetLayers = fcLayers;
+    }
+    checkOptBool(fc, @"attention_sink_bias", false, "dflash_config.attention_sink_bias");
+    if (fc[@"attention_mode"] && fc[@"attention_mode"] != [NSNull null] && ![fc[@"attention_mode"] isEqual:@"gqa"])
+      throw std::invalid_argument("dflash_config.attention_mode must be gqa");
+    const uint32_t blockSize = reqWhole(fc[@"block_size"], "dflash_config.block_size");
+    const uint32_t convTaps = reqWhole(fc[@"conv_kernel_size"], "dflash_config.conv_kernel_size");
+    const uint32_t selectorTopK = reqWhole(fc[@"selector_top_k"], "dflash_config.selector_top_k");
+    if ((blockSize != SPLASH_DRAFT_QUERY_ROWS && blockSize != SPLASH_TARGET_VERIFY_ROWS) ||
+        reqWhole(fc[@"conv_group_size"], "dflash_config.conv_group_size") != SPLASH_DRAFT_CONVOLUTION_GROUP ||
+        (convTaps != 2u && convTaps != 4u) ||
+        reqWhole(fc[@"selector_rank"], "dflash_config.selector_rank") != SPLASH_DRAFT_SELECTOR_RANK ||
+        (selectorTopK != SPLASH_DRAFT_CANDIDATES && selectorTopK != 32u))
+      throw std::invalid_argument("unsupported dflash_config geometry");
+    bool tapModeBlockReadout = false;
+    if (fc[@"tap_mode"] && fc[@"tap_mode"] != [NSNull null]) {
+      if ([fc[@"tap_mode"] isEqual:@"block_readout"]) tapModeBlockReadout = true;
+      else throw std::invalid_argument("unsupported dflash_config.tap_mode");
+    }
+    const uint32_t maskToken = reqWhole(fc[@"mask_token_id"], "dflash_config.mask_token_id");
+    if (maskToken >= NemoChonkModel::vocabulary)
+      throw std::invalid_argument("dflash_config.mask_token_id exceeds vocabulary");
+
+    NSArray *ids = reqArr(fc, @"target_layer_ids", "dflash_config.target_layer_ids");
+    std::vector<uint32_t> targetLayers;
+    targetLayers.reserve(ids.count);
+    for (id v in ids) targetLayers.push_back(reqWhole(v, "dflash_config.target_layer_ids"));
+    if (targetLayers.size() != 5u || !(tapModeBlockReadout || numTargetLayers == kBlocks) ||
+        targetLayers.back() != kBlocks - 1u ||
+        std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end()) {
+      throw std::invalid_argument(
+          "NemoChonk DFlash2 draft target_layer_ids must be 5 ascending block_readout ids ending at 39");
+    }
+
+    const uint32_t numLayers = reqWhole(d[@"num_hidden_layers"], "draft num_hidden_layers");
+    const uint32_t inter = reqWhole(d[@"intermediate_size"], "draft intermediate_size");
+    NSArray *layerTypes = reqArr(d, @"layer_types", "draft layer_types");
+    if (layerTypes.count != numLayers)
+      throw std::invalid_argument("draft layer_types length must match num_hidden_layers");
+    for (id lt in layerTypes)
+      if (![lt isEqual:@"sliding_attention"] && ![lt isEqual:@"full_attention"])
+        throw std::invalid_argument("draft layer_types must be sliding_attention or full_attention");
+
+    uint32_t noRopeMask = 0;
+    if (d[@"no_rope_layers"] && d[@"no_rope_layers"] != [NSNull null]) {
+      NSArray *noRope = reqArr(d, @"no_rope_layers", "draft no_rope_layers");
+      for (id v in noRope) {
+        const uint32_t idx = reqWhole(v, "draft no_rope_layers");
+        if (idx >= numLayers || idx >= 32u)
+          throw std::invalid_argument("draft no_rope_layers index out of range");
+        noRopeMask |= (1u << idx);
+      }
+    }
+
+    const uint32_t qHeads = reqWhole(d[@"num_attention_heads"], "draft num_attention_heads");
+    const uint32_t kvHeads = reqWhole(d[@"num_key_value_heads"], "draft num_key_value_heads");
+    const uint32_t queryRows =
+        draft_heads_compiled(qHeads, kvHeads, blockSize) ? blockSize : SPLASH_DRAFT_QUERY_ROWS;
+    const DraftAttentionHeads heads{.query = qHeads,
+                                    .kv = kvHeads,
+                                    .causal = reqBool(d, @"is_causal", "draft is_causal"),
+                                    .convTaps = convTaps,
+                                    .queryRows = queryRows,
+                                    .noRopeLayerMask = noRopeMask};
+    return {draftLayout(kHidden, NemoChonkModel::vocabulary, numLayers, inter, theta, targetLayers, heads),
+            maskToken, true};
+  }
+}
+
+void NemoChonkModel::inspectDraft(const std::filesystem::path &configPath) {
+  static_cast<void>(readDraftConfig(configPath));
+}
 
 } // namespace splash::model

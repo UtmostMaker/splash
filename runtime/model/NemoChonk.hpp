@@ -4,11 +4,15 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/NemoChonk.h"
+#include "model/DFlashDraft.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightMemory.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/AneNemoFfn.hpp"
 #include "ops/AneNemoMixer.hpp"
+#include "ops/DraftAttention.hpp"
+#include "ops/DraftSelector.hpp"
+#include "ops/ExecutionPlans.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
 #include "ops/PagedKv.hpp"
@@ -79,6 +83,19 @@ struct NemoChonkOptions final {
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
   bool enableMtp = true;           // Load companion blk.40 MTP predictor when present in directory
   uint32_t maxImagePatches = 0;    // Maximum Pixtral patches per image (0 disables vision encoder)
+  std::optional<std::filesystem::path> draftDirectory; // Optional external DFlash2 draft directory
+};
+
+struct NemoDraftConfig final {
+  DFlashDraftLayout layout;
+  uint32_t maskToken = 0;
+  bool blockReadoutTaps = false;
+};
+
+struct NemoDFlashProposalDist final {
+  uint32_t token = 0;
+  std::span<const uint32_t> candidates;
+  std::span<const float> probs;
 };
 
 struct NemoChonkStepStats final {
@@ -100,10 +117,13 @@ struct NemoAneStats final {
 
 struct NemoDecodeLane final {
   uint32_t lane;
-  std::span<const uint32_t> tokens; // Anchor plus lookup tokens, or the anchor alone for MTP.
+  std::span<const uint32_t> tokens; // Anchor plus lookup tokens, or the anchor alone for MTP/DFlash2.
   std::span<const uint32_t> pages;
   uint32_t allowMask;
   uint32_t mtpDepth = 0;
+  uint32_t dflashDepth = 0;
+  float draftTemperature = 0.0f;
+  uint64_t draftSeed = 0;
 };
 
 struct NemoRows final {
@@ -118,6 +138,7 @@ struct NemoPendingCommand final {
   std::array<NemoRows, 2> ranges{};
   uint32_t width = 1;
   bool verify = false;
+  bool isDecode = false;
 };
 
 class NemoChonkModel final {
@@ -144,14 +165,17 @@ public:
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
                                               NemoKvFormat format = NemoKvFormat::BFloat16,
                                               bool hasVision = false, uint32_t lanes = 1,
-                                              bool hasMtp = false) noexcept;
+                                              bool hasMtp = false, bool hasDFlash = false) noexcept;
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
                                             NemoKvFormat format = NemoKvFormat::BFloat16,
                                             bool hasVision = false, uint32_t lanes = 1,
-                                            bool hasMtp = false) noexcept;
-  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled,
-                                                          NemoKvFormat format = NemoKvFormat::BFloat16,
-                                                          uint32_t maxImagePatches = 0, uint32_t lanes = 1) noexcept;
+                                            bool hasMtp = false, bool hasDFlash = false) noexcept;
+  [[nodiscard]] static NemoChonkOptions optionsForServing(
+      uint32_t context, bool aneEnabled, NemoKvFormat format = NemoKvFormat::BFloat16,
+      uint32_t maxImagePatches = 0, uint32_t lanes = 1,
+      std::optional<std::filesystem::path> draftDirectory = std::nullopt) noexcept;
+  [[nodiscard]] static NemoDraftConfig readDraftConfig(const std::filesystem::path &configPath);
+  static void inspectDraft(const std::filesystem::path &configPath);
   [[nodiscard]] static std::vector<std::filesystem::path> findGgufsInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static std::optional<std::filesystem::path> findMtpGgufInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static std::optional<std::filesystem::path> findVisionGgufInDirectory(const std::filesystem::path &path);
@@ -181,6 +205,9 @@ public:
   [[nodiscard]] const ops::AneNemoMixer *aneMixer() const noexcept { return aneMixer_.get(); }
   [[nodiscard]] const ops::AneNemoFfn *aneFfn() const noexcept { return aneFfn_.get(); }
   [[nodiscard]] bool hasMtp() const noexcept { return hasMtp_; }
+  [[nodiscard]] bool hasDFlash() const noexcept { return hasDFlash_; }
+  [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
+  [[nodiscard]] NemoDFlashProposalDist dflashProposalDist(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint64_t kvBytesPerPage() const noexcept {
     return pageBytes(options_.kvFormat) + (hasMtp_ ? mtpPageBytes : 0);
   }
@@ -327,14 +354,27 @@ private:
     uint32_t position = 0;
     uint32_t pending = 0;
     uint32_t offset = 0;
+    uint32_t predSlot = 0;
+    uint32_t dflashDrafted = 0;
+    mutable uint32_t dflashCommittedInVerify = 0;
+    mutable uint32_t pendingContextStart = 0;
+    mutable uint32_t pendingContextRows = 0;
+    mutable bool needsDraftRebuild = false;
+    std::unique_ptr<DFlashDraftRing> draftRing;
+    std::unique_ptr<DFlashContextWindow> draftWindow;
+    metal::MetalBuffer pendingContextHidden;
   };
   void stagePages(uint32_t lane, uint32_t count, std::span<const uint32_t> pages);
   void addDsa(metal::CommandGraph &graph, std::span<const NemoRows> ranges, uint32_t rows,
               const LayerWeights *layer, bool cacheOnly) const;
   void loadWeights(const std::vector<std::filesystem::path> &ggufPaths);
   void loadMtpWeights();
+  void loadDFlashWeights();
   void loadVisionWeights();
   void allocateStateAndScratch();
+  void encodePendingDraftContext(metal::CommandGraph &graph, std::span<const uint32_t> laneIds) const;
+  void flushPendingDraftContext(uint32_t lane) const;
+  void flushDraftTapRows(uint32_t lane, uint32_t srcRowOffset, uint32_t count, uint32_t startPosition) const;
   void initAneMixer();
   void initAneFfn();
   void releaseAne();
@@ -385,8 +425,29 @@ private:
   std::vector<DsaState> dsaStates_;
   std::filesystem::path modelSourcePath_;
   bool hasMtp_ = false;
+  bool hasDFlash_ = false;
   MtpWeights mtp_{};
   DsaState mtpState_{};
+  uint32_t dflashMaskToken_ = 0;
+  bool dflashBlockReadoutTaps_ = false;
+  std::array<uint32_t, 4> dflashTapBlocks_{};
+  DFlashDraftLayout dflashLayout_{};
+  DFlashDraftWeights dflashWeights_{};
+  std::unique_ptr<ops::ExecutionPlans> dflashPlans_;
+  std::unique_ptr<DFlashDraft> dflash_;
+  std::shared_ptr<StateAllocationTracker> dflashStateTracker_;
+  DFlashDecodeBuffers dflashDecode_{};
+  DFlashPrefillBuffers dflashPrefill_{};
+  ops::DraftSelectorBuffers dflashSelector_{};
+  metal::MetalBuffer dflashInvFreq_;
+  metal::MetalBuffer dflashInputTokens_;
+  metal::MetalBuffer dflashDraftPositions_;
+  metal::MetalBuffer dflashContextPositions_;
+  metal::MetalBuffer dflashLengths_;
+  metal::MetalBuffer dflashPackMeta_;
+  metal::MetalBuffer dflashPendingBuf_;
+  metal::MetalBuffer capturedHiddenBuf_;
+  uint32_t dflashHeadStorageRows_ = 0;
   std::unique_ptr<OpenGguf> visionGguf_;
   metal::MetalBuffer visionImage_;
   std::unique_ptr<ops::Pixtral> encoder_;

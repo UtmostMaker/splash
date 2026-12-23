@@ -82,6 +82,10 @@ void addPackMtpCache(metal::CommandGraph &graph, const metal::MetalBuffer &srcTo
                      const metal::MetalBuffer &prevReadout, const metal::MetalBuffer &dstTokens,
                      const metal::MetalBuffer &dstHidden, const NemoMtpPackParams &params);
 
+void addPackDFlashVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &treeTokens,
+                            const metal::MetalBuffer &treeSizes, const metal::MetalBuffer &meta,
+                            const metal::MetalBuffer &targetIds, uint32_t lanes);
+
 void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
                         const metal::MetalBuffer &ikScales, const metal::MetalBuffer &iw,
                         const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,

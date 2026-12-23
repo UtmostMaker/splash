@@ -18,19 +18,19 @@ using q8sgf::mma;
 using q8sgf::page_token;
 using q8sgf::ValueRun;
 
-template <bool Causal, ushort N>
+template <uint GroupQHeads, uint Rows, bool Causal, ushort N>
 inline void split_phase_sgf(
     device const bfloat *queries, device const bfloat *keys, device const bfloat *values,
     device const bfloat *query_keys, device const bfloat *query_values,
     device float *partial, uint value_stride, uint cache_length, uint split, uint splits,
     threadgroup uint *query_stage, uint sg, uint lane) {
-  constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS;       // 32 (4 query heads x 8 proposals)
+  constexpr uint M = GroupQHeads * Rows;                // 32 (4x8) or 48 (3x16)
   constexpr uint D = SPLASH_DRAFT_HEAD_DIMENSION;       // 128
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;        // 8
+  constexpr uint kRowChunks = Rows / 8;                 // 1 (Rows=8) or 2 (Rows=16)
   constexpr uint Window = SPLASH_DRAFT_SLIDING_WINDOW;  // 2048
   constexpr float kScoreScale = 0.08838834765f;         // 1 / sqrt(128)
-  static_assert(M == 32 && D == 128 && Rows == 8 && N == 64,
-                "draft_sgf assumes 32x128 draft attention over 64-key tiles");
+  static_assert(D == 128 && (Rows == 8 || Rows == 16) && N == 64,
+                "draft_sgf supports 8- or 16-row draft attention over 64-key tiles");
 
   const uint common_start = cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
   const uint old_count = cache_length - common_start;
@@ -49,9 +49,10 @@ inline void split_phase_sgf(
 
   const Lane l = lane_map(lane);
   const uint fm = l.fm, fn = l.fn;
-  // Each of the 4 simdgroups owns one query head's 8 proposal rows; fn is even (0, 2, 4, 6).
+  // Each simdgroup owns 8 contiguous query rows: (head_in_group * Rows + prop_chunk * 8 + fn).
   const uint row = sg * 8 + fn;
-  const uint2 qp(cache_length + fn, cache_length + fn + 1);
+  const uint prop_base = (sg % kRowChunks) * 8 + fn;
+  const uint2 qp(cache_length + prop_base, cache_length + prop_base + 1);
   const uint2 row_start(qp.x >= Window - 1 ? qp.x - (Window - 1) : 0,
                         qp.y >= Window - 1 ? qp.y - (Window - 1) : 0);
   const uint2 hidden_prefix = row_start - common_start;
@@ -151,29 +152,41 @@ inline void split_phase_sgf(
     }
   }
 
-  // Last split attends the 8 current proposal rows directly in registers.
+  // Last split attends the current proposal rows (8 or 16) directly in registers.
   if (split + 1 == splits) {
-    float2 cur_score(0.0f);
+    float2 cur_score[kRowChunks];
+    bool2 vis[kRowChunks];
+    float2 local_max(-INFINITY);
 #pragma unroll
-    for (uint b = 0; b < 2; ++b) {
-      KeyRun<bfloat> run;
-      run.load(query_keys + ulong(fm) * D + 64 * b + 8 * fn);
+    for (uint sc = 0; sc < kRowChunks; ++sc) {
+      cur_score[sc] = float2(0.0f);
 #pragma unroll
-      for (uint t = 0; t < 8; ++t)
-        mma(cur_score, run.step(t), bfloat_pair(my_q[(b * 8 + t) * 32 + lane]));
+      for (uint b = 0; b < 2; ++b) {
+        KeyRun<bfloat> run;
+        run.load(query_keys + ulong(sc * 8 + fm) * D + 64 * b + 8 * fn);
+#pragma unroll
+        for (uint t = 0; t < 8; ++t)
+          mma(cur_score[sc], run.step(t), bfloat_pair(my_q[(b * 8 + t) * 32 + lane]));
+      }
+      const uint key_idx = sc * 8 + fm;
+      vis[sc] = bool2(!Causal || key_idx <= prop_base, !Causal || key_idx <= prop_base + 1);
+      cur_score[sc] = float2(vis[sc].x ? cur_score[sc].x * kScoreScale : -INFINITY,
+                             vis[sc].y ? cur_score[sc].y * kScoreScale : -INFINITY);
+      local_max = max(local_max, cur_score[sc]);
     }
-    const bool2 vis(!Causal || fm <= fn, !Causal || fm <= fn + 1);
-    cur_score = float2(vis.x ? cur_score.x * kScoreScale : -INFINITY,
-                       vis.y ? cur_score.y * kScoreScale : -INFINITY);
-    float2 local_max = cur_score;
     local_max = max(local_max, simd_shuffle_xor(local_max, 2));
     local_max = max(local_max, simd_shuffle_xor(local_max, 4));
     local_max = max(local_max, simd_shuffle_xor(local_max, 16));
     const float2 next_max = max(row_max, local_max);
 
-    const float2 prob(vis.x ? fast::exp(cur_score.x - next_max.x) : 0.0f,
-                      vis.y ? fast::exp(cur_score.y - next_max.y) : 0.0f);
-    float2 local_sum = prob;
+    float2 prob[kRowChunks];
+    float2 local_sum(0.0f);
+#pragma unroll
+    for (uint sc = 0; sc < kRowChunks; ++sc) {
+      prob[sc] = float2(vis[sc].x ? fast::exp(cur_score[sc].x - next_max.x) : 0.0f,
+                        vis[sc].y ? fast::exp(cur_score[sc].y - next_max.y) : 0.0f);
+      local_sum += prob[sc];
+    }
     local_sum += simd_shuffle_xor(local_sum, 2);
     local_sum += simd_shuffle_xor(local_sum, 4);
     local_sum += simd_shuffle_xor(local_sum, 16);
@@ -191,9 +204,12 @@ inline void split_phase_sgf(
     }
 
 #pragma unroll
-    for (uint d = 0; d < 16; ++d) {
-      const uint vpair = *reinterpret_cast<device const uint *>(query_values + (8 * d + fm) * Rows + fn);
-      mma(output[d], bfloat_pair(vpair), prob);
+    for (uint sc = 0; sc < kRowChunks; ++sc) {
+#pragma unroll
+      for (uint d = 0; d < 16; ++d) {
+        const uint vpair = *reinterpret_cast<device const uint *>(query_values + (8 * d + fm) * Rows + sc * 8 + fn);
+        mma(output[d], bfloat_pair(vpair), prob[sc]);
+      }
     }
   }
 

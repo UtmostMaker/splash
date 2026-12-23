@@ -132,6 +132,13 @@ void addPackMtpCache(metal::CommandGraph &graph, const metal::MetalBuffer &srcTo
             {params.count, 1, 1}, {256, 1, 1});
 }
 
+void addPackDFlashVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &treeTokens,
+                            const metal::MetalBuffer &treeSizes, const metal::MetalBuffer &meta,
+                            const metal::MetalBuffer &targetIds, uint32_t lanes) {
+  if (!lanes || lanes > 8u) throw std::invalid_argument("invalid DFlash verify pack lanes");
+  graph.add("nemo_pack_dflash_verify_ids", {treeTokens, treeSizes, meta, targetIds}, lanes, {1, 1, 1}, {32, 1, 1});
+}
+
 namespace {
 constexpr uint32_t kTopkScratchWords = 2180u;
 

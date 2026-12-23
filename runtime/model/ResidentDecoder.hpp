@@ -38,15 +38,17 @@ public:
   }
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
                                               bool kvFp8 = false, bool hasVision = false, uint32_t lanes = 1,
-                                              bool hasMtp = false) noexcept {
+                                              bool hasMtp = false, bool hasDFlash = false) noexcept {
     return NemoChonkModel::requiredBytes(context, aneEnabled,
-                                         kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16, hasVision, lanes, hasMtp);
+                                         kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16, hasVision, lanes,
+                                         hasMtp, hasDFlash);
   }
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
                                             bool kvFp8 = false, bool hasVision = false, uint32_t lanes = 1,
-                                              bool hasMtp = false) noexcept {
+                                            bool hasMtp = false, bool hasDFlash = false) noexcept {
     return NemoChonkModel::autoContext(budgetBytes, aneEnabled,
-                                       kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16, hasVision, lanes, hasMtp);
+                                       kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16, hasVision, lanes,
+                                       hasMtp, hasDFlash);
   }
   [[nodiscard]] static bool aneRequested(bool neuralEngine) noexcept {
     const NemoChonkOptions opts = NemoChonkModel::optionsForServing(1, neuralEngine);
@@ -54,7 +56,8 @@ public:
   }
 
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  bool aneEnabled, bool kvFp8 = false, uint32_t maxImagePatches = 0, uint32_t lanes = 1);
+                  bool aneEnabled, bool kvFp8 = false, uint32_t maxImagePatches = 0, uint32_t lanes = 1,
+                  std::optional<std::filesystem::path> draftDirectory = std::nullopt);
   ~ResidentDecoder() override;
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
@@ -82,6 +85,7 @@ public:
   [[nodiscard]] uint64_t kvPageBytes() const noexcept { return model_.kvPageBytes(); }
   [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept { return model_.stateSnapshotBytes(); }
   [[nodiscard]] bool hasMtp() const noexcept { return model_.hasMtp(); }
+  [[nodiscard]] bool hasExternalDraft() const noexcept { return model_.hasDFlash(); }
   [[nodiscard]] bool usesFp8Kv() const noexcept { return kvFormat_ == NemoKvFormat::Fp8E4M3; }
   void readPage(uint32_t page, std::span<std::byte> dst) const { model_.readPage(page, dst); }
   void writePage(uint32_t page, std::span<const std::byte> src) { model_.writePage(page, src); }

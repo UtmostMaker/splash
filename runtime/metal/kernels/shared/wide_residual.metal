@@ -626,3 +626,21 @@ kernel void nemo_pack_mtp_cache(device const uint *src_tokens [[buffer(0)]],
     dst_h[d] = src_h[d];
   }
 }
+
+// Pack anchor + up to m.y DFlash2 tree tokens (clamped to tree_sizes[tid]) into target_ids.
+// meta[p] = {dstRowOff, proposals, treeStride, 0}.
+kernel void nemo_pack_dflash_verify_ids(device const uint *tree_tokens [[buffer(0)]],
+                                        device const uint *tree_sizes [[buffer(1)]],
+                                        device const uint4 *meta [[buffer(2)]],
+                                        device uint *target_ids [[buffer(3)]],
+                                        constant uint &lanes [[buffer(4)]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  if (tid >= lanes) return;
+  const uint4 m = meta[tid];
+  const uint base = tid * m.z;
+  const uint anchor = tree_tokens[base];
+  const uint avail = tree_sizes[tid];
+  target_ids[m.x] = anchor;
+  for (uint j = 0; j < m.y; ++j)
+    target_ids[m.x + 1u + j] = (j + 1u < avail) ? tree_tokens[base + 1u + j] : anchor;
+}

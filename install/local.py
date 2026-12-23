@@ -157,10 +157,14 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
         if inspected.family.draft_repo is not None:
             repo = _draft(inspected.family, draft)
             files |= upstream.draft_files(repo, inspected)
-        elif draft or lora:
-            raise ModelError(
-                "a resident target takes no external draft or adapter"
-            )
+        else:
+            if lora:
+                raise ModelError(
+                    "a resident target takes no LoRA adapter"
+                )
+            if draft:
+                repo = hub.Repository.local_directory(draft)
+                files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     if inspected.family.name == "NemoChonk-Nano-95B-A7B":
         mtp_dir = target if target.is_dir() else target.parent
@@ -236,8 +240,8 @@ def _from_installation(args):
         or resolved.parent != root / ".resolved"
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
-    if record["target_format"] == "mistral" and (args.lora or args.draft_model):
-        raise ModelError("a resident target takes no external draft or adapter")
+    if record["target_format"] == "mistral" and args.lora:
+        raise ModelError("a resident target takes no LoRA adapter")
     selected = {
         name: entry
         for name, entry in record["files"].items()

@@ -1962,12 +1962,14 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
-    if family.draft_repo is None:
-        if selection.draft_model or selection.draft_revision:
-            raise models.ModelError(
-                "a resident target takes no external draft"
-            )
+    if family.draft_repo is None and not (
+        selection.draft_model or selection.draft_revision
+    ):
         return None
+    if family.draft_repo is None and not selection.draft_model:
+        raise models.ModelError(
+            "--draft-revision requires --draft-model for a resident target"
+        )
     recorded = installed and installed["sources"].get("draft")
     asked = target.listed
     if recorded and not asked:
@@ -2096,11 +2098,7 @@ def _draft(target, installed, draft, following=0):
     (downloaded and checked for the target). following is the bytes of the
     downloads after it (Repository.download's reserve)."""
     family = target.family
-    if family.draft_repo is None:
-        if selection.draft_model or selection.draft_revision:
-            raise models.ModelError(
-                "a resident target takes no external draft"
-            )
+    if draft is None:
         return None
     recorded = installed and installed["sources"].get("draft")
     if draft.identity() != recorded:

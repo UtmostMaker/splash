@@ -290,6 +290,47 @@ struct ResidentDecoder::Sequence final {
   uint32_t mtpProbeD3Counter = 0;
   bool mtpMeasuredD2 = false;
   bool mtpMeasuredD3 = false;
+  double dflashAccNum = 3.5;
+  double dflashAccDen = 5.0;
+  uint32_t dflashCooldown = 0;
+
+  uint32_t chooseDFlashDepth(uint32_t maxFit, size_t activeLanes) noexcept {
+    if (maxFit == 0u) return 0u;
+    if (dflashCooldown > 0u) {
+      --dflashCooldown;
+      if (dflashCooldown > 0u) return 0u;
+      dflashAccNum = std::max(dflashAccNum, 0.48 * dflashAccDen);
+      return std::min<uint32_t>(2u, maxFit);
+    }
+    const double p = std::clamp(dflashAccNum / std::max(dflashAccDen, 1e-6), 0.05, 0.95);
+    const bool longCtx = (prefill + generated) > 2048u;
+    // M2 Max measured cycle curve: N=1 ~25ms, +1.8..2.6ms per extra verify row, +~3.5ms DFlash2 draft.
+    const double singleMs = activeLanes == 1 ? (longCtx ? 25.0 : 23.0) : 28.0;
+    const double baseMs = singleMs + (activeLanes == 1 ? 3.5 : 4.5);
+    const double rowMs = activeLanes == 1 ? 2.1 : 3.2;
+    uint32_t bestK = longCtx ? 1u : 0u;
+    double bestRate = longCtx ? 0.0 : (1.0 / singleMs);
+    double expected = 1.0, pPow = 1.0;
+    for (uint32_t k = 1u; k <= maxFit; ++k) {
+      pPow *= p;
+      expected += pPow;
+      const double rate = expected / (baseMs + rowMs * k);
+      if (rate > bestRate) {
+        bestRate = rate;
+        bestK = k;
+      }
+    }
+    if (bestK == 0u) dflashCooldown = 6u;
+    return bestK;
+  }
+
+  void recordDFlashOutcome(uint32_t drafted, uint32_t acceptedDraft) noexcept {
+    if (!drafted) return;
+    const uint32_t denom = std::min(drafted, acceptedDraft + 1u);
+    constexpr double decay = 0.85;
+    dflashAccNum = decay * dflashAccNum + static_cast<double>(acceptedDraft);
+    dflashAccDen = decay * dflashAccDen + static_cast<double>(denom);
+  }
 
   uint32_t chooseMtpDepth(uint32_t maxFit) noexcept {
     if (maxFit == 0u) return 0u;
@@ -462,13 +503,131 @@ struct ResidentDecoder::Sequence final {
     }
     return dist.back().id;
   }
+
+  struct VerifySampledResult final {
+    bool accepted = false;
+    std::optional<uint32_t> token;
+  };
+
+  // Lossless speculative rejection sampling against DFlash2's candidate distribution Q.
+  VerifySampledResult verifyDFlashSampled(std::span<const float> logits, const NemoDFlashProposalDist &draft,
+                                          ModelStepResult &result) {
+    const auto &p = sampling;
+    double bestScore = -INFINITY;
+    uint32_t bestId = 0;
+    for (uint32_t id = 0; id < logits.size(); ++id) {
+      if (!tokenAllowed(id)) continue;
+      if (!std::isfinite(logits[id])) {
+        result.failure = "nonfinite target logits";
+        return {false, std::nullopt};
+      }
+      const double score = adjustedScore(id, logits[id]);
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = id;
+      }
+    }
+    if (!std::isfinite(bestScore)) return {false, std::nullopt};
+
+    struct DistEntry {
+      uint32_t id;
+      double prob;
+    };
+    const double cutoff = bestScore + p.temperature * std::log(std::max<double>(p.minP, 1e-8));
+    std::vector<DistEntry> candidates;
+    candidates.reserve(256);
+    for (uint32_t id = 0; id < logits.size(); ++id) {
+      if (!tokenAllowed(id)) continue;
+      const double score = adjustedScore(id, logits[id]);
+      if (score >= cutoff) candidates.push_back({id, score});
+    }
+    if (candidates.empty()) candidates.push_back({bestId, bestScore});
+    auto higher = [](const DistEntry &a, const DistEntry &b) {
+      return a.prob == b.prob ? a.id < b.id : a.prob > b.prob;
+    };
+    if (p.topK && p.topK < candidates.size()) {
+      std::partial_sort(candidates.begin(), candidates.begin() + p.topK, candidates.end(), higher);
+      candidates.resize(p.topK);
+    } else {
+      std::sort(candidates.begin(), candidates.end(), higher);
+    }
+    double total = 0.0;
+    std::vector<DistEntry> pDist;
+    pDist.reserve(candidates.size());
+    for (const auto &c : candidates) {
+      const double w = std::exp((c.prob - bestScore) / p.temperature);
+      if (w >= p.minP) {
+        total += w;
+        pDist.push_back({c.id, w});
+      }
+    }
+    if (pDist.empty()) pDist.push_back({bestId, 1.0});
+    else {
+      double kept = 0.0;
+      size_t keepCount = 0;
+      const double topCutoff = total * p.topP;
+      for (size_t i = 0; i < pDist.size(); ++i) {
+        kept += pDist[i].prob;
+        keepCount = i + 1;
+        if (kept >= topCutoff) break;
+      }
+      pDist.resize(keepCount);
+      const double inv = 1.0 / kept;
+      for (auto &e : pDist) e.prob *= inv;
+    }
+
+    auto qProb = [&](uint32_t id) -> double {
+      for (size_t i = 0; i < draft.candidates.size(); ++i)
+        if (draft.candidates[i] == id) return std::max<double>(0.0, static_cast<double>(draft.probs[i]));
+      return 0.0;
+    };
+    double pProp = 0.0;
+    for (const auto &e : pDist) {
+      if (e.id == draft.token) {
+        pProp = e.prob;
+        break;
+      }
+    }
+    const double qProp = qProb(draft.token);
+    const double u = std::generate_canonical<double, 53>(random);
+    if (qProp > 0.0 && u * qProp <= pProp) return {true, draft.token};
+
+    auto drawFrom = [&](const std::vector<DistEntry> &d) -> uint32_t {
+      const double draw = std::generate_canonical<double, 53>(random);
+      double acc = 0.0;
+      for (const auto &e : d) {
+        acc += e.prob;
+        if (draw <= acc) return e.id;
+      }
+      return d.back().id;
+    };
+    std::vector<DistEntry> residual;
+    residual.reserve(pDist.size());
+    double rTotal = 0.0;
+    for (const auto &e : pDist) {
+      const double diff = e.prob - qProb(e.id);
+      if (diff > 0.0) {
+        rTotal += diff;
+        residual.push_back({e.id, diff});
+      }
+    }
+    if (rTotal > 0.0) {
+      const double inv = 1.0 / rTotal;
+      for (auto &e : residual) e.prob *= inv;
+      return {false, drawFrom(residual)};
+    }
+    return {false, drawFrom(pDist)};
+  }
 };
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 bool aneEnabled, bool kvFp8, uint32_t maxImagePatches, uint32_t lanes)
+                                 bool aneEnabled, bool kvFp8, uint32_t maxImagePatches, uint32_t lanes,
+                                 std::optional<std::filesystem::path> draftDirectory)
     : pages_(NemoChonkModel::pageCount(context)),
       kvFormat_(kvFp8 ? NemoKvFormat::Fp8E4M3 : NemoKvFormat::BFloat16),
-      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, kvFormat_, maxImagePatches, lanes)),
+      model_(backend, directory,
+             NemoChonkModel::optionsForServing(context, aneEnabled, kvFormat_, maxImagePatches, lanes,
+                                               std::move(draftDirectory))),
       statePool_(std::make_shared<StatePool>(backend, model_.stateSnapshotBytes())), active_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
@@ -569,6 +728,9 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.mtpProbeD3Counter = 0;
   sequence.mtpMeasuredD2 = false;
   sequence.mtpMeasuredD3 = false;
+  sequence.dflashAccNum = 3.5;
+  sequence.dflashAccDen = 5.0;
+  sequence.dflashCooldown = 0;
   if (request.prompt.size() > sequence.lookup.tokens().size()) {
     sequence.lookup.append(request.prompt.subspan(sequence.lookup.tokens().size()));
   }
@@ -893,17 +1055,28 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     if (props.size() < 2u) {
       props.clear();
     }
-    const uint32_t maxMtpFit = std::min({items.size() == 1 ? 3u : 2u, remGenAfterAnchor - 1u, availAfterAnchor});
-    const uint32_t mtpDepth =
-        (props.empty() && canSpeculate && model_.hasMtp() && curPos >= 1u) ? s.chooseMtpDepth(maxMtpFit) : 0u;
+    uint32_t mtpDepth = 0u;
+    uint32_t dflashDepth = 0u;
+    if (props.empty() && canSpeculate && curPos >= 1u) {
+      if (model_.hasDFlash()) {
+        const uint32_t maxDfFit =
+            std::min({items.size() == 1 ? SPLASH_DRAFT_PROPOSAL_TOKENS : 3u, remGenAfterAnchor - 1u, availAfterAnchor});
+        dflashDepth = s.chooseDFlashDepth(maxDfFit, items.size());
+      } else if (model_.hasMtp()) {
+        const uint32_t maxMtpFit = std::min({items.size() == 1 ? 3u : 2u, remGenAfterAnchor - 1u, availAfterAnchor});
+        mtpDepth = s.chooseMtpDepth(maxMtpFit);
+      }
+    }
 
     const uint32_t offset = rows;
     const uint32_t supplied = 1u + static_cast<uint32_t>(props.size());
-    const uint32_t count = supplied + mtpDepth;
+    const uint32_t count = supplied + mtpDepth + dflashDepth;
     auto &input = inputs[width];
     input[0] = *token;
     std::copy(props.begin(), props.end(), input.begin() + 1);
-    batch[width++] = {s.lane, {input.data(), supplied}, item.pageTable, s.allowMask(), mtpDepth};
+    const uint64_t draftSeed = dflashDepth ? s.random() : 0u;
+    batch[width++] = {s.lane,      {input.data(), supplied}, item.pageTable, s.allowMask(), mtpDepth,
+                      dflashDepth, s.sampling.temperature,   draftSeed};
     rows += count;
     s.gpuArgmaxValid = true;
     if (s.constrained) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
@@ -920,7 +1093,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       }
     }
     const auto stepStart = AwakeClock::now();
-    step->finish[i] = [this, &s, offset, count, mtpDepth, stepStart, props = std::move(props),
+    step->finish[i] = [this, &s, offset, count, mtpDepth, dflashDepth, stepStart, props = std::move(props),
                        slot = std::move(slot), capture, pickToken, ticket = step.get()](ModelStepResult &r) mutable {
       if (count == 1) {
         s.retainHead(model_, offset, r);
@@ -931,12 +1104,29 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
         return;
       }
-      for (uint32_t j = 0; j < mtpDepth; ++j) props.push_back(model_.draftedToken(j, s.lane));
+      const uint32_t dfCount = dflashDepth > 0u ? model_.dflashProposalCount(s.lane) : 0u;
+      if (dflashDepth > 0u) {
+        for (uint32_t j = 0; j < dfCount; ++j) props.push_back(model_.draftedToken(j, s.lane));
+      } else {
+        for (uint32_t j = 0; j < mtpDepth; ++j) props.push_back(model_.draftedToken(j, s.lane));
+      }
       r.draftedTokens = static_cast<uint32_t>(props.size());
       uint32_t accepted = 1u;
       bool stopEarly = false;
+      const bool useDFlashSampled =
+          dflashDepth > 0u && s.sampling.temperature > 0.0F && !s.constrained && !s.hasPenalties() &&
+          !s.budgetNear(dfCount + 1u);
       for (uint32_t j = 0; j < props.size(); ++j) {
-        const std::optional<uint32_t> next = pickToken(offset + j, r);
+        std::optional<uint32_t> next;
+        bool matched = false;
+        if (useDFlashSampled) {
+          const auto ver = s.verifyDFlashSampled(model_.logitsAt(offset + j), model_.dflashProposalDist(j, s.lane), r);
+          next = ver.token;
+          matched = ver.accepted && next && *next == props[j];
+        } else {
+          next = pickToken(offset + j, r);
+          matched = next && *next == props[j];
+        }
         if (!next) {
           if (r.failure.empty()) r.failure = "no token satisfies the output constraint";
           stopEarly = true;
@@ -947,7 +1137,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           stopEarly = true;
           break;
         }
-        if (*next != props[j] || s.stopsThinking(*next) || s.budgetNear(1u)) {
+        if (!matched || s.stopsThinking(*next) || s.budgetNear(1u)) {
           s.pendingToken = *next;
           stopEarly = true;
           break;
@@ -970,7 +1160,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           s.pendingToken = *bonus;
         }
       }
-      if (mtpDepth > 0u) {
+      if (dflashDepth > 0u) {
+        s.recordDFlashOutcome(dfCount, r.acceptedDraftTokens);
+      } else if (mtpDepth > 0u) {
         s.recordMtpOutcome(mtpDepth, r.acceptedDraftTokens, millisecondsSince(stepStart));
       }
       if (slot && capture <= accepted) {
