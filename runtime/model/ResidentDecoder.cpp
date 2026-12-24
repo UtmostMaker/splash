@@ -1,4 +1,6 @@
 #include "model/ResidentDecoder.hpp"
+#include "model/DraftDepth.hpp"
+#include "model/LogitScan.hpp"
 #include "model/LookupProposals.hpp"
 
 #include "AwakeClock.hpp"
@@ -283,13 +285,7 @@ struct ResidentDecoder::Sequence final {
   std::unordered_map<uint32_t, uint32_t> counts;
   std::optional<uint32_t> pendingToken;
   bool gpuArgmaxValid = false;
-  double mtpAcceptEma = 0.55;
-  double mtpMsPerTok[4] = {25.0, 19.5, 21.0, 22.0};
-  uint32_t mtpProbeCounter = 0;
-  uint32_t mtpProbeD2Counter = 0;
-  uint32_t mtpProbeD3Counter = 0;
-  bool mtpMeasuredD2 = false;
-  bool mtpMeasuredD3 = false;
+  DraftDepth mtpDepths;
   double dflashAccNum = 3.5;
   double dflashAccDen = 5.0;
   uint32_t dflashCooldown = 0;
@@ -330,52 +326,6 @@ struct ResidentDecoder::Sequence final {
     constexpr double decay = 0.85;
     dflashAccNum = decay * dflashAccNum + static_cast<double>(acceptedDraft);
     dflashAccDen = decay * dflashAccDen + static_cast<double>(denom);
-  }
-
-  uint32_t chooseMtpDepth(uint32_t maxFit) noexcept {
-    if (maxFit == 0u) return 0u;
-    if (mtpAcceptEma < 0.28) {
-      if (++mtpProbeCounter < 16u) return 0u;
-      mtpProbeCounter = 0u;
-      return 1u;
-    }
-    if (maxFit >= 3u) {
-      if (mtpAcceptEma >= 0.72 && (!mtpMeasuredD3 || ++mtpProbeD3Counter >= 32u)) {
-        mtpProbeD3Counter = 0u;
-        return 3u;
-      }
-      if (mtpMeasuredD3 && mtpAcceptEma >= 0.68 &&
-          mtpMsPerTok[3] < std::min(mtpMsPerTok[1], mtpMsPerTok[2]) * 0.98) {
-        return 3u;
-      }
-    }
-    if (maxFit < 2u) return 1u;
-    if (mtpAcceptEma >= 0.65 && (!mtpMeasuredD2 || ++mtpProbeD2Counter >= 24u)) {
-      mtpProbeD2Counter = 0u;
-      return 2u;
-    }
-    if (mtpMeasuredD2 && mtpAcceptEma >= 0.60 && mtpMsPerTok[2] < mtpMsPerTok[1] * 0.98) {
-      return 2u;
-    }
-    return 1u;
-  }
-
-  void recordMtpOutcome(uint32_t drafted, uint32_t acceptedDraft, double elapsedMs) noexcept {
-    if (drafted == 0u) return;
-    const double rate = static_cast<double>(acceptedDraft) / static_cast<double>(drafted);
-    mtpAcceptEma = 0.8 * mtpAcceptEma + 0.2 * rate;
-    if (mtpAcceptEma >= 0.28) mtpProbeCounter = 0u;
-    const double msPerTok = elapsedMs / static_cast<double>(1u + acceptedDraft);
-    const uint32_t idx = std::min<uint32_t>(drafted, 3u);
-    if (drafted == 2u && !mtpMeasuredD2) {
-      mtpMsPerTok[2] = msPerTok;
-      mtpMeasuredD2 = true;
-    } else if (drafted == 3u && !mtpMeasuredD3) {
-      mtpMsPerTok[3] = msPerTok;
-      mtpMeasuredD3 = true;
-    } else {
-      mtpMsPerTok[idx] = 0.75 * mtpMsPerTok[idx] + 0.25 * msPerTok;
-    }
   }
 
   bool budgetNear(uint32_t lookahead = 0) const noexcept {
@@ -429,44 +379,65 @@ struct ResidentDecoder::Sequence final {
     ++generated;
   }
 
+  struct ScoredToken {
+    uint32_t id = 0;
+    double score = -INFINITY;
+  };
+
+  // The best allowed token and, when sampling, in id order those min_p can keep.
+  // False without an allowed token, or with a failure on a nonfinite logit.
+  bool scanLogits(std::span<const float> logits, ScoredToken &best, std::vector<ScoredToken> &candidates,
+                  ModelStepResult &result) const {
+    const bool plain = !constrained && counts.empty() && logits.size() > kText;
+    const uint32_t scalarEnd = plain ? kText : static_cast<uint32_t>(logits.size());
+    for (uint32_t id = 0; id < scalarEnd; ++id) {
+      if (!tokenAllowed(id)) continue;
+      if (!std::isfinite(logits[id])) {
+        result.failure = "nonfinite target logits";
+        return false;
+      }
+      const double score = adjustedScore(id, logits[id]);
+      if (score > best.score) best = {id, score};
+    }
+    // Every id from kText on is allowed and unadjusted here, so a vector scan reads them.
+    const auto text = plain ? logits.subspan(kText) : std::span<const float>{};
+    if (plain) {
+      const auto high = finiteMaximum(text);
+      if (!high) {
+        result.failure = "nonfinite target logits";
+        return false;
+      }
+      if (*high > best.score) {
+        best = {kText + static_cast<uint32_t>(std::ranges::find(text, *high) - text.begin()), *high};
+      }
+    }
+    if (!std::isfinite(best.score)) return false;
+    if (sampling.temperature == 0.0F) return true;
+    const double cutoff = best.score + sampling.temperature * std::log(std::max<double>(sampling.minP, 1e-8));
+    candidates.reserve(256);
+    for (uint32_t id = 0; id < scalarEnd; ++id) {
+      if (!tokenAllowed(id)) continue;
+      const double score = adjustedScore(id, logits[id]);
+      if (score >= cutoff) candidates.push_back({id, score});
+    }
+    visitAtLeast(text, cutoff, [&](uint32_t i, float score) { candidates.push_back({kText + i, score}); });
+    if (candidates.empty()) candidates.push_back(best);
+    return true;
+  }
+
   std::optional<uint32_t> sample(std::span<const float> logits, ModelStepResult &result) {
     if (thinking && budget && generated >= budget->tokens) {
       const uint32_t token = budget->end.at(generated - budget->tokens);
       return tokenAllowed(token) ? std::optional{token} : std::nullopt;
     }
     const auto &p = sampling;
-    double bestScore = -INFINITY;
-    uint32_t bestId = 0;
-    for (uint32_t id = 0; id < logits.size(); ++id) {
-      if (!tokenAllowed(id)) continue;
-      if (!std::isfinite(logits[id])) {
-        result.failure = "nonfinite target logits";
-        return std::nullopt;
-      }
-      const double score = adjustedScore(id, logits[id]);
-      if (score > bestScore) {
-        bestScore = score;
-        bestId = id;
-      }
-    }
-    if (!std::isfinite(bestScore)) return std::nullopt;
+    ScoredToken best;
+    std::vector<ScoredToken> candidates;
+    if (!scanLogits(logits, best, candidates, result)) return std::nullopt;
+    const double bestScore = best.score;
+    const uint32_t bestId = best.id;
     if (p.temperature == 0.0F) return bestId;
-
-    // O(N) threshold pre-filter before sorting (avoids O(V log V) sort over 262K vocab).
-    struct Candidate {
-      uint32_t id;
-      double score;
-    };
-    const double cutoff = bestScore + p.temperature * std::log(std::max<double>(p.minP, 1e-8));
-    std::vector<Candidate> candidates;
-    candidates.reserve(256);
-    for (uint32_t id = 0; id < logits.size(); ++id) {
-      if (!tokenAllowed(id)) continue;
-      const double score = adjustedScore(id, logits[id]);
-      if (score >= cutoff) candidates.push_back({id, score});
-    }
-    if (candidates.empty()) candidates.push_back({bestId, bestScore});
-    auto higher = [](const Candidate &a, const Candidate &b) {
+    auto higher = [](const ScoredToken &a, const ScoredToken &b) {
       return a.score == b.score ? a.id < b.id : a.score > b.score;
     };
     if (p.topK && p.topK < candidates.size()) {
@@ -476,7 +447,7 @@ struct ResidentDecoder::Sequence final {
       std::sort(candidates.begin(), candidates.end(), higher);
     }
     double total = 0.0;
-    std::vector<Candidate> dist;
+    std::vector<ScoredToken> dist;
     dist.reserve(candidates.size());
     for (const auto &c : candidates) {
       const double weight = std::exp((c.score - bestScore) / p.temperature);
@@ -513,37 +484,18 @@ struct ResidentDecoder::Sequence final {
   VerifySampledResult verifyDFlashSampled(std::span<const float> logits, const NemoDFlashProposalDist &draft,
                                           ModelStepResult &result) {
     const auto &p = sampling;
-    double bestScore = -INFINITY;
-    uint32_t bestId = 0;
-    for (uint32_t id = 0; id < logits.size(); ++id) {
-      if (!tokenAllowed(id)) continue;
-      if (!std::isfinite(logits[id])) {
-        result.failure = "nonfinite target logits";
-        return {false, std::nullopt};
-      }
-      const double score = adjustedScore(id, logits[id]);
-      if (score > bestScore) {
-        bestScore = score;
-        bestId = id;
-      }
-    }
-    if (!std::isfinite(bestScore)) return {false, std::nullopt};
+    ScoredToken best;
+    std::vector<ScoredToken> candidates;
+    if (!scanLogits(logits, best, candidates, result)) return {false, std::nullopt};
+    const double bestScore = best.score;
+    const uint32_t bestId = best.id;
 
     struct DistEntry {
       uint32_t id;
       double prob;
     };
-    const double cutoff = bestScore + p.temperature * std::log(std::max<double>(p.minP, 1e-8));
-    std::vector<DistEntry> candidates;
-    candidates.reserve(256);
-    for (uint32_t id = 0; id < logits.size(); ++id) {
-      if (!tokenAllowed(id)) continue;
-      const double score = adjustedScore(id, logits[id]);
-      if (score >= cutoff) candidates.push_back({id, score});
-    }
-    if (candidates.empty()) candidates.push_back({bestId, bestScore});
-    auto higher = [](const DistEntry &a, const DistEntry &b) {
-      return a.prob == b.prob ? a.id < b.id : a.prob > b.prob;
+    auto higher = [](const ScoredToken &a, const ScoredToken &b) {
+      return a.score == b.score ? a.id < b.id : a.score > b.score;
     };
     if (p.topK && p.topK < candidates.size()) {
       std::partial_sort(candidates.begin(), candidates.begin() + p.topK, candidates.end(), higher);
@@ -555,7 +507,7 @@ struct ResidentDecoder::Sequence final {
     std::vector<DistEntry> pDist;
     pDist.reserve(candidates.size());
     for (const auto &c : candidates) {
-      const double w = std::exp((c.prob - bestScore) / p.temperature);
+      const double w = std::exp((c.score - bestScore) / p.temperature);
       if (w >= p.minP) {
         total += w;
         pDist.push_back({c.id, w});
@@ -718,16 +670,7 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.limit = request.maxNewTokens;
   sequence.gpuArgmaxValid = false;
   sequence.pendingToken.reset();
-  sequence.mtpAcceptEma = 0.55;
-  sequence.mtpMsPerTok[0] = 25.0;
-  sequence.mtpMsPerTok[1] = 19.5;
-  sequence.mtpMsPerTok[2] = 21.0;
-  sequence.mtpMsPerTok[3] = 22.0;
-  sequence.mtpProbeCounter = 0;
-  sequence.mtpProbeD2Counter = 0;
-  sequence.mtpProbeD3Counter = 0;
-  sequence.mtpMeasuredD2 = false;
-  sequence.mtpMeasuredD3 = false;
+  sequence.mtpDepths = {};
   sequence.dflashAccNum = 3.5;
   sequence.dflashAccDen = 5.0;
   sequence.dflashCooldown = 0;
@@ -1057,6 +1000,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     }
     uint32_t mtpDepth = 0u;
     uint32_t dflashDepth = 0u;
+    bool timedMtp = false;
     if (props.empty() && canSpeculate && curPos >= 1u) {
       if (model_.hasDFlash()) {
         const uint32_t maxDfFit =
@@ -1064,7 +1008,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         dflashDepth = s.chooseDFlashDepth(maxDfFit, items.size());
       } else if (model_.hasMtp()) {
         const uint32_t maxMtpFit = std::min({items.size() == 1 ? 3u : 2u, remGenAfterAnchor - 1u, availAfterAnchor});
-        mtpDepth = s.chooseMtpDepth(maxMtpFit);
+        mtpDepth = s.mtpDepths.choose(maxMtpFit, items.size());
+        timedMtp = true;
       }
     }
 
@@ -1093,9 +1038,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       }
     }
     const auto stepStart = AwakeClock::now();
-    step->finish[i] = [this, &s, offset, count, mtpDepth, dflashDepth, stepStart, props = std::move(props),
-                       slot = std::move(slot), capture, pickToken, ticket = step.get()](ModelStepResult &r) mutable {
+    step->finish[i] = [this, &s, offset, count, mtpDepth, dflashDepth, timedMtp, lanesNow = items.size(), stepStart,
+                       props = std::move(props), slot = std::move(slot), capture, pickToken, ticket = step.get()](ModelStepResult &r) mutable {
       if (count == 1) {
+        if (timedMtp) s.mtpDepths.record(0, 0, millisecondsSince(stepStart), lanesNow);
         s.retainHead(model_, offset, r);
         if (ticket->verifyPending) model_.commitVerify(1, s.lane);
         if (slot) {
@@ -1163,7 +1109,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       if (dflashDepth > 0u) {
         s.recordDFlashOutcome(dfCount, r.acceptedDraftTokens);
       } else if (mtpDepth > 0u) {
-        s.recordMtpOutcome(mtpDepth, r.acceptedDraftTokens, millisecondsSince(stepStart));
+        s.mtpDepths.record(mtpDepth, r.acceptedDraftTokens, millisecondsSince(stepStart), lanesNow);
       }
       if (slot && capture <= accepted) {
         model_.captureVerifySlot(capture - 1u, slot->span(), s.lane);
