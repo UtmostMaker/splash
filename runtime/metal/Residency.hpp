@@ -1,18 +1,97 @@
 #pragma once
 
 #include "AwakeClock.hpp"
+
+#include <chrono>
+#include <cstdint>
+
+#ifdef __OBJC__
 #include "MetalBackend.hpp"
 
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 
-#include <chrono>
-#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string_view>
+#endif
 
 namespace splash::metal {
+
+// How long after a command completes a resting heartbeat still rests:
+// longer than the host time between the commands of one request, as an
+// image's encode before its prefill, shorter than a client's time between
+// requests. It counts from the completion, so a command longer than it
+// leaves no request in the gap before the next one.
+inline constexpr std::chrono::seconds kResidencyQuiet{1};
+
+// Share of device.recommendedMaxWorkingSetSize at or above which the Apple7/8
+// residency heartbeat rests while commands run: 3/4 (75%).
+//
+// Far from the working set limit, resting starves the residency set while
+// commands run back to back (weight repacks and warmup), so macOS unwires the
+// buffers and rewires them per command (fork issue #177).
+//
+// Near the working set limit, requesting the whole set every 500 ms wires
+// unused buffers and evicts what the next command needs (fork issue #128).
+// Under system memory pressure, requesting the whole set also takes reclaimable
+// host memory.
+//
+// At 3/4, 32 GB streamed and near-limit starts (at 76% and above) rest, and the
+// memory pressure flag covers tighter host memory at any allocation size.
+inline constexpr uint64_t kResidencyRestNumerator = 3;
+inline constexpr uint64_t kResidencyRestDenominator = 4;
+
+// The most of the working set still free at which it rests: 8 GiB. 3/4 alone
+// left a 192 GB M2 Ultra (172 GiB working set) resting at 132.84 GiB with its
+// experts resident, far from any eviction (fork issue #177). A 32 GB Mac's
+// 3/4 leaves about 6 GiB, so this does not change it. A 64 GB Mac rests from
+// 43.84 GiB instead of 38.88, and a 192 GB one from 164.
+inline constexpr uint64_t kResidencyRestHeadroomBytes = uint64_t{8} << 30;
+
+// What a backend that may rest the heartbeat says of its commands and memory,
+// asked from the heartbeat's queue (Apple7/8): whether a command or tail is in
+// flight, whether a long command explicitly renews residency, when the last one
+// completed (the epoch before the first), the backend's or device's allocated
+// bytes, the GPU's recommended working set size, and whether macOS reports
+// memory pressure (warning or critical).
+struct ResidencyBusy final {
+  bool inFlight = false;
+  // A long command with ample headroom can keep its entire set wired.
+  bool renew = false;
+  AwakeClock::time_point completed{};
+  uint64_t allocatedBytes = 0;
+  uint64_t workingSetBytes = 0;
+  bool memoryPressure = false;
+};
+
+// Whether an Apple7/8 residency heartbeat rests instead of calling
+// requestResidency on a non-lapsed beat at `now`. `usedSince` is true when
+// use() ran between the sample of `busy` and the beat's lock, covering a
+// submission the sample may have missed (fork issue #136).
+//
+// Returns true only when memory is near the GPU's working set limit (at or
+// above 3/4 of workingSetBytes, with at most kResidencyRestHeadroomBytes of it
+// free) or macOS reports memory pressure, and the backend is busy (a command
+// without explicit renewal is in flight, one completed within kResidencyQuiet,
+// or a use raced the sample). Far from the limit without pressure, or once idle
+// past kResidencyQuiet, returns false so the heartbeat requests residency as
+// upstream does.
+[[nodiscard]] constexpr bool shouldRestResidencyHeartbeat(
+    const ResidencyBusy &busy, AwakeClock::time_point now, bool usedSince) noexcept {
+  if (busy.inFlight && busy.renew && !usedSince) return false;
+  const uint64_t free =
+      busy.workingSetBytes > busy.allocatedBytes ? busy.workingSetBytes - busy.allocatedBytes : 0;
+  const bool nearWorkingSetLimit =
+      busy.workingSetBytes > 0 && free <= kResidencyRestHeadroomBytes &&
+      static_cast<unsigned __int128>(busy.allocatedBytes) * kResidencyRestDenominator >=
+          static_cast<unsigned __int128>(busy.workingSetBytes) * kResidencyRestNumerator;
+  if (!nearWorkingSetLimit && !busy.memoryPressure) return false;
+  const bool recent = busy.completed != AwakeClock::time_point{} && now - busy.completed < kResidencyQuiet;
+  return busy.inFlight || recent || usedSince;
+}
+
+#ifdef __OBJC__
 
 // Holds every buffer of a backend in one residency set, wired between the
 // commands of its command queue. One request holds them only about two
@@ -31,19 +110,15 @@ namespace splash::metal {
 // fold near the GPU's working set limit. A command makes resident only what
 // its encoders use (MetalBackend::setTableReach).
 //
-// On Apple7/8 the heartbeat normally rests while the backend is busy: while a
-// command is in flight, or for kQuiet after one completed. A request
-// makes the whole set resident, buffers no command of the moment uses among
-// them, and near the working set limit Metal then evicts what the next
-// command needs, which wires it again and evicts the set's. A streamed
-// expert command names its store's every chunk, so each request asks for
-// the whole store (M1 Max with 32 GB, Qwen4-35B-A3B UD-Q6_K, 24 GiB budget:
-// 5.1 tok/s with a request every 500 ms, 42.2 without, on the same request;
-// found by @brobert1984, fork issue #128). Between commands, the time the set
-// protects against macOS compressing or dropping idle memory, the heartbeat
-// requests it as before, and the keep-alive counts from the last beat that
-// found a command in flight, so a command longer than it does not end
-// residency under itself. On Apple9 and later nothing of this runs: the
+// On Apple7/8 the heartbeat also rests while the backend is busy near the
+// working set limit or under system memory pressure
+// (shouldRestResidencyHeartbeat): while a command is in flight, or for kQuiet
+// after one completed. Far from the limit without memory pressure it requests
+// the set every 500 ms as upstream does (fork issue #177). Between commands,
+// the time the set protects against macOS compressing or dropping idle memory,
+// the heartbeat requests it as before, and the keep-alive counts from the last
+// beat that found a command in flight, so a command longer than it does not
+// end residency under itself. On Apple9 and later nothing of this runs: the
 // heartbeat requests the set as upstream does.
 class Residency final {
 public:
@@ -51,18 +126,11 @@ public:
   // (kernels/shared/residency.metal).
   static constexpr std::string_view kKickPipeline = "residency_kick";
 
-  // What a backend that rests the heartbeat says of its commands, asked from
-  // the heartbeat's queue: whether one is in flight, and when the last one
-  // completed (the epoch before the first).
-  struct Busy {
-    bool inFlight = false;
-    // A long command with ample headroom can keep its entire set wired.
-    bool renew = false;
-    AwakeClock::time_point completed;
-  };
+  using Busy = ResidencyBusy;
 
-  // A nonempty `busy` makes the heartbeat rest while the backend is busy
-  // (Apple7/8); an empty one never rests it.
+  // A nonempty `busy` lets the heartbeat rest while the backend is busy near
+  // the working set limit or under memory pressure (Apple7/8). An empty one
+  // never rests it.
   Residency(id<MTLDevice> device, id<MTLComputePipelineState> kick,
             double keepAliveSeconds, std::function<Busy()> busy = {})
       : kick_(kick), keepAlive_(keepAliveSeconds), busy_(std::move(busy)) {
@@ -135,33 +203,29 @@ public:
 
 private:
   static constexpr uint64_t kBeat = 500 * NSEC_PER_MSEC;
-  // How long after a command completes a resting heartbeat still rests:
-  // longer than the host time between the commands of one request, as an
-  // image's encode before its prefill, shorter than a client's time between
-  // requests. It counts from the completion, so a command longer than it
-  // leaves no request in the gap before the next one.
-  static constexpr std::chrono::seconds kQuiet{1};
+  static constexpr std::chrono::seconds kQuiet = kResidencyQuiet;
 
   void beat() {
     // A use (a command's submission) between the sample of busy_ and the
-    // lock is one the sample may have missed: the heartbeat rests for it.
+    // lock is one the sample may have missed: the heartbeat rests for it
+    // when memory is tight.
     const AwakeClock::time_point useBefore = [&] {
       std::lock_guard lock(mutex_);
       return lastUse_;
     }();
     const Busy busy = busy_ ? busy_() : Busy{};
-    bool lapsed, recent, usedSince;
+    bool lapsed, rest;
     {
       std::lock_guard lock(mutex_);
       const AwakeClock::time_point now = AwakeClock::now();
-      usedSince = lastUse_ != useBefore;
+      const bool usedSince = lastUse_ != useBefore;
       if (busy.inFlight) lastUse_ = now;
       lapsed = now - lastUse_ >= keepAlive_;
       held_ = !lapsed;
-      recent = now - busy.completed < kQuiet;
+      rest = busy_ && shouldRestResidencyHeartbeat(busy, now, usedSince);
     }
     if (!lapsed) {
-      if (!busy_ || (!usedSince && (busy.inFlight ? busy.renew : !recent))) [set_ requestResidency];
+      if (!rest) [set_ requestResidency];
       return;
     }
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);
@@ -192,5 +256,7 @@ private:
   AwakeClock::time_point lastUse_;
   bool held_ = false;
 };
+
+#endif
 
 } // namespace splash::metal
