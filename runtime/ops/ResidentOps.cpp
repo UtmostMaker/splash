@@ -9,6 +9,28 @@
 
 namespace splash::ops::resident {
 
+void addProxyPack(metal::CommandGraph &graph, const Projection &head, const TextProxyBuffers &b,
+                  uint32_t count, bool sequential) {
+  const auto &w = head.blocks().segments.front();
+  graph.add("text_proxy_pack_rows_q8", {w.plane0, w.meta, b.pairs, b.codes, b.scales, b.ids},
+            uint32_t(sequential), {count, 1, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
+}
+
+void addProxyProposal(metal::CommandGraph &graph, const Projection &head, const TextProxyBuffers &b,
+                      const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
+                      const metal::MetalBuffer &next, const TextProxyParams &params, uint32_t rows) {
+  const auto &w = head.blocks().segments.front();
+  graph.add("text_proxy_prep_x", {input, b.scratch}, {1, rows, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
+  graph.add("text_proxy_score", {b.scratch, b.codes, b.scales, b.ids}, params,
+            {TEXT_PROXY_ROWS / 32u, rows, 1}, {128, 1, 1});
+  graph.add("text_proxy_select", {b.scratch}, {TEXT_PROXY_LISTS, rows, 1}, {32, 1, 1});
+  graph.add("text_proxy_merge", {b.scratch}, 0u, {TEXT_PROXY_MERGED, rows, 1}, {32, 1, 1});
+  graph.add("text_proxy_merge", {b.scratch}, 1u, {1, rows, 1}, {32, 1, 1});
+  graph.add("text_proxy_rescore_q8", {input, w.plane0, w.meta, b.scratch, b.dist}, params,
+            {TEXT_PROXY_TOP, rows, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
+  graph.add("text_proxy_sample", {b.dist, tokens, next}, params, {rows, 1, 1}, {32, 1, 1});
+}
+
 void addBatchColumns(metal::CommandGraph &graph, const Linear &decode, const metal::MetalBuffer &input,
                      const Projection &proj, const metal::MetalBuffer &output, const LinearScratch &scratch,
                      uint32_t rows) {
@@ -246,6 +268,14 @@ void addDsaMqaPrefillBf16(metal::CommandGraph &graph, const metal::MetalBuffer &
 
 void addClampedRelu2(metal::CommandGraph &graph, const metal::MetalBuffer &buf, const NemoClampedRelu2Params &params) {
   graph.add("nemo_clamped_relu2_bf16", {buf}, params, {(params.count + 1023) / 1024, 1, 1}, {256, 1, 1});
+}
+
+void addLatentRoutesGroup(metal::CommandGraph &graph, const MoeScratch &scratch, const metal::MetalBuffer &bias,
+                          const MoeLatentParams &params) {
+  if (!params.rows || params.rows > 8u) throw std::invalid_argument("invalid latent route rows");
+  graph.add("latent_routes_group", {scratch.groupedInput, bias, scratch.selectedExperts, scratch.routingWeights,
+                                    scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, scratch.routeRows},
+            params, {1, 1, 1}, {256, 1, 1});
 }
 
 void addBiasedRouteAndGroup(metal::CommandGraph &graph, const MoeScratch &scratch, const metal::MetalBuffer &bias,

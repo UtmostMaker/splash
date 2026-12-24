@@ -4,11 +4,13 @@
 //   nemochonk-benchmark METALLIB GGUF_PATH
 //     [--parity REF_JSON]
 //     [--bench PROMPTS_JSON] [--repeats N] [--n-predict N] [--out OUT_JSON]
-//     [--lanes2-test] [--profile] [--chunk N] [--max-seq N] [--int8]
+//     [--lanes2-test] [--route-test] [--proxy-restore-test] [--proxy-test] [--mtp-bench] [--mtp-prompts JSON] [--profile] [--chunk N] [--max-seq N] [--int8]
 
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
+#include "model/Bfloat16.hpp"
 #include "model/NemoChonk.hpp"
+#include "tests/engine/TestAdmission.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -33,6 +35,250 @@
 using namespace splash;
 using namespace splash::model;
 using Clock = std::chrono::steady_clock;
+
+namespace splash::model {
+
+struct NemoProxyBenchmark {
+  static void enable(NemoChonkModel &m, bool enabled) {
+    if (enabled && !m.proxy_.dist) throw std::runtime_error("proxy unavailable");
+    m.useProxy_ = enabled;
+  }
+
+  static void restoreTest(NemoChonkModel &m) {
+    if (!m.hasMtpProposalDist() || m.options_.maxSeqLen < 524 || m.options_.maxChunkRows < 4)
+      throw std::invalid_argument("proxy-restore-test needs Q8 MTP, 524 positions and four chunk rows");
+    m.reset();
+    std::vector<uint32_t> prompt(520);
+    std::iota(prompt.begin(), prompt.end(), 40000u);
+    m.prefill(prompt);
+    const auto boundary = m.length();
+    std::vector<uint8_t> snapshot(m.stateSnapshotBytes());
+    m.captureState(snapshot);
+    const auto propose = [&] {
+      const uint32_t anchor = 80000;
+      const NemoDecodeLane in{0, {&anchor, 1}, {}, 0, 3, 0, 0.9f, 42};
+      auto cmd = m.submitDecode({&in, 1});
+      m.finishVerify(cmd);
+      std::array<TextProxySampleDist, 3> saved{};
+      for (uint32_t j = 0; j < 3; ++j) {
+        const auto d = m.mtpProposalDist(j);
+        if (std::ranges::any_of(d.candidates, [](uint32_t id) { return id < 1000; }))
+          throw std::runtime_error("proxy ignored token mask");
+        saved[j] = static_cast<const TextProxySampleDist *>(m.proxy_.dist.contents())[j];
+      }
+      m.commitVerify(0);
+      return saved;
+    };
+    const auto before = propose();
+    std::vector<uint8_t> rolledBack(snapshot.size());
+    m.captureState(rolledBack);
+    if (snapshot != rolledBack) throw std::runtime_error("proxy rollback changed snapshot");
+    m.reset();
+    m.weightMemory().release();
+    splash::test::restoreWeights(m.weightMemory());
+    m.restoreState(boundary, snapshot);
+    const auto after = propose();
+    if (std::memcmp(before.data(), after.data(), sizeof(before)) != 0)
+      throw std::runtime_error("proxy changed after weight restore");
+    std::printf("PASS proxy ring wrap, rollback, state and weight restore, three sampled ranks\n");
+  }
+
+  static void routeTest(NemoChonkModel &m) {
+    if (!m.hasMtp_ || m.options_.maxChunkRows < 8 || m.config_.experts != 512 || m.config_.expertsPerToken != 10)
+      throw std::invalid_argument("route-test needs MTP with 512 experts, top 10 and eight chunk rows");
+    auto &s = m.moeScratch_;
+    auto bias = m.backend_.allocateBuffer(512 * sizeof(float), metal::BufferStorage::Shared, "test/route-bias");
+    const auto *real = static_cast<const float *>(m.mtp_.expProbsB.contents());
+    auto *scores = static_cast<float *>(s.groupedInput.contents());
+    const uint32_t up = m.config_.moeExpertFfn / GGUF_TILE_COLUMNS, down = m.config_.moeLatent / GGUF_TILE_COLUMNS;
+    for (uint32_t rows = 1; rows <= 8; ++rows) {
+      for (uint32_t sample = 0; sample < 4; ++sample) {
+        for (uint32_t e = 0; e < 512; ++e) {
+          static_cast<float *>(bias.contents())[e] = sample < 2 ? 0.0f : real[e];
+          for (uint32_t r = 0; r < rows; ++r) {
+            const float x = float((e * 719u + r * 421u) % 1031u) / 128 - 4;
+            scores[r * 512u + e] = sample == 0 ? 0 : sample == 1 ? float(e % 37) : sample == 2 ? x : x * 32;
+          }
+        }
+        // Atomic grouping may permute an expert's rows. Check both maps before sorting each tile.
+        const auto run = [&](bool fused) {
+          for (const auto &b : {s.tileCount, s.tileDescriptors, s.selectedExperts, s.routingWeights,
+                                s.groupedRoutes, s.routeRows})
+            std::memset(b.contents(), fused ? 0xff : 0x55, b.sizeBytes());
+          metal::CommandGraph graph;
+          if (fused) {
+            ops::resident::addLatentRoutesGroup(graph, s, bias, {rows, up, down, m.config_.routedScale});
+          } else {
+            ops::resident::addBiasedRouteAndGroup(graph, s, bias, m.slotTable_,
+                {{rows, m.config_.hidden, 512, 10}, m.config_.routedScale}, {rows, 10, 8, 512, up, down, 0, 0, 0});
+          }
+          static_cast<void>(m.backend_.submitCommandAsync(graph.command()).wait());
+          const auto &count = *static_cast<const MoeTileCount *>(s.tileCount.contents());
+          const auto *tiles = static_cast<const MoeTileDescriptor *>(s.tileDescriptors.contents());
+          const auto *grouped = static_cast<const uint32_t *>(s.groupedRoutes.contents());
+          const auto *inverse = static_cast<const uint32_t *>(s.routeRows.contents());
+          const auto *selected = static_cast<const uint32_t *>(s.selectedExperts.contents());
+          const uint32_t n = rows * 10u;
+          if (count.tiles > n) throw std::runtime_error("invalid route tile count");
+          std::vector<uint32_t> result(grouped, grouped + n);
+          uint32_t cursor = 0;
+          for (uint32_t t = 0; t < count.tiles; ++t) {
+            const auto &tile = tiles[t];
+            if (tile.first_row != cursor || !tile.rows || tile.rows > n - cursor)
+              throw std::runtime_error("invalid route tile");
+            for (uint32_t j = cursor; j < cursor + tile.rows; ++j) {
+              if (grouped[j] >= n || inverse[grouped[j]] != j || selected[grouped[j]] != tile.expert)
+                throw std::runtime_error("invalid grouped route");
+            }
+            std::sort(result.begin() + cursor, result.begin() + cursor + tile.rows);
+            cursor += tile.rows;
+          }
+          if (cursor != n) throw std::runtime_error("missing grouped routes");
+          const auto append = [&](const void *data, size_t bytes) {
+            const size_t base = result.size();
+            result.resize(base + bytes / sizeof(uint32_t));
+            std::memcpy(result.data() + base, data, bytes);
+          };
+          append(selected, n * sizeof(uint32_t));
+          append(s.routingWeights.contents(), n * sizeof(float));
+          append(&count, sizeof(count));
+          append(tiles, count.tiles * sizeof(*tiles));
+          return result;
+        };
+        const auto ref = run(false);
+        if (run(true) != ref) throw std::runtime_error("route parity failed for rows=" + std::to_string(rows) +
+                                                       " sample=" + std::to_string(sample));
+      }
+    }
+    std::printf("PASS latent routes, 1..8 rows, exact experts, weights, grids, tiles and route membership\n");
+  }
+
+  // Check rows on both sides of plane and proxy tile boundaries.
+  static void checkPack(const NemoChonkModel &m) {
+    const auto &head = m.lmHead_.blocks().segments.front();
+    const auto *q8 = static_cast<const int8_t *>(head.plane0.contents());
+    const auto *meta = static_cast<const uint16_t *>(head.meta.contents());
+    const auto *ids = static_cast<const uint32_t *>(m.proxy_.ids.contents());
+    const auto *codes = static_cast<const uint32_t *>(m.proxy_.codes.contents());
+    const auto *scales = static_cast<const uint16_t *>(m.proxy_.scales.contents());
+    for (uint32_t row : {0u, 31u, 32u, 63u, 64u, TEXT_PROXY_BASE_ROWS - 1u, TEXT_PROXY_BASE_ROWS}) {
+      if (row == TEXT_PROXY_BASE_ROWS && !m.lanes_[0].ring.count) continue;
+      const uint32_t tok = row == TEXT_PROXY_BASE_ROWS ? m.lanes_[0].ring.ids[0] : row;
+      if (ids[row] != tok) throw std::runtime_error("proxy token map mismatch");
+      for (uint32_t b = 0; b < TEXT_PROXY_BLOCKS; ++b) {
+        const auto src = quant_tile_index(tok, b, TEXT_PROXY_BLOCKS);
+        const uint32_t dst = ((row / 32u) * TEXT_PROXY_GPS + b / 2u) * 32u + row % 32u;
+        const float sc = widenFloat16(scales[dst * 2u + b % 2u]);
+        double norm = 0, approx = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+          const double w = q8[src * 32 + quant_slot(i)] * widenFloat16(meta[src]);
+          const uint32_t word = codes[dst * 4 + (b % 2u) * 2 + i / 16u];
+          const double v = (double((word >> (2 * (i % 16))) & 3u) - 1.5) * sc;
+          if (v * w < 0) throw std::runtime_error("proxy Q8 sign mismatch");
+          norm += w * w;
+          approx += v * v;
+        }
+        if (!std::isfinite(approx) || std::abs(norm - approx) > norm * 0.002 + 1e-10)
+          throw std::runtime_error("proxy block norm mismatch");
+      }
+    }
+  }
+
+  static bool test(NemoChonkModel &m, std::span<const uint32_t> prompt, uint32_t steps) {
+    if (!m.hasMtpProposalDist() || !steps || m.options_.maxSeqLen < 2u || steps > m.options_.maxSeqLen - 2u)
+      throw std::invalid_argument("proxy-test needs Q8 MTP, proxy enabled and room for the decode steps");
+    const std::array<uint32_t, 4> seed{1, 1032, 33001, 70002};
+    if (prompt.empty()) prompt = seed;
+    prompt = prompt.first(std::min<size_t>({prompt.size(), 600u, m.options_.maxSeqLen - steps - 1u}));
+    m.reset();
+    m.prefill(prompt);
+    uint32_t tok = m.argmaxToken(), agree = 0;
+    double maxError = 0, minSum = INFINITY, maxSum = 0, maxProbError = 0;
+    std::map<std::string, double> times;
+    constexpr float temp = 0.8f;
+    for (uint32_t i = 0; i < steps; ++i) {
+      const NemoDecodeLane in{0, {&tok, 1}, {}, NEMO_ALLOW_ALL, 1, 0, temp, 12345ULL + i};
+      auto cmd = m.submitDecode({&in, 1});
+      m.finishVerify(cmd);
+      tok = m.argmaxTokenAt(0);
+      const auto dist = m.mtpProposalDist(0);
+      const auto sampled = *static_cast<const TextProxySampleDist *>(m.proxy_.dist.contents());
+      const double sum = std::accumulate(dist.probs.begin(), dist.probs.end(), 0.0);
+      if (!std::isfinite(sum) || std::abs(sum - 1) > 1e-5 || dist.token != m.draftedToken(0))
+        throw std::runtime_error("invalid sampled proposal");
+      minSum = std::min(minSum, sum);
+      maxSum = std::max(maxSum, sum);
+      m.commitVerify(1);
+      if (!i) checkPack(m);
+
+      // Cache-only synchronization preserves the final predictor readout.
+      metal::CommandGraph full, proxy;
+      m.addLinear(full, m.mtpHeadOut_, m.lmHead_, m.logitsF32_, 1);
+      const uint32_t mask = NEMO_ALLOW_ALL;
+      ops::resident::addArgmaxF32(full, m.logitsF32_, m.argmaxBuf_, m.config_.vocab, {&mask, 1}, 32);
+      ops::resident::addArgmaxFinish(full, m.argmaxBuf_, m.tokensBuf_, m.mtpCacheTokens_, {m.config_.vocab, 0, 32, 1});
+      TextProxyParams params{};
+      params.row[0] = {0, TEXT_PROXY_BASE_ROWS + m.lanes_[0].ring.count, mask, 1, 0, 0, 0};
+      ops::resident::addProxyProposal(proxy, m.lmHead_, m.proxy_, m.mtpHeadOut_, m.tokensBuf_, m.mtpCacheTokens_,
+                                      params, 1);
+      auto &backend = m.backend_;
+      times["full head + argmax"] += backend.submitCommandAsync(full.command()).wait().gpuSeconds;
+      times["proxy total"] += backend.submitCommandAsync(proxy.command()).wait().gpuSeconds;
+      if (i < 16) {
+        metal::BackendInstrumentation::setDispatchProfiling(backend, true);
+        static_cast<void>(backend.submitCommandAsync(proxy.command()).wait());
+        metal::BackendInstrumentation::setDispatchProfiling(backend, false);
+        for (const auto &t : metal::BackendInstrumentation::takeDispatchProfile(backend))
+          times[t.pipelineName] += t.gpuSeconds;
+      }
+      const auto &greedy = *static_cast<const TextProxySampleDist *>(m.proxy_.dist.contents());
+      if (i < 16) {
+        const auto &work = *static_cast<const TextProxyScratch *>(m.proxy_.scratch.contents());
+        std::vector<TextProxyCandidate> ranked(work.scores, work.scores + TEXT_PROXY_ROWS);
+        std::partial_sort(ranked.begin(), ranked.begin() + TEXT_PROXY_TOP, ranked.end(),
+                          [](const auto &a, const auto &b) {
+                            return a.score == b.score ? a.token < b.token : a.score > b.score;
+                          });
+        for (uint32_t k = 0; k < TEXT_PROXY_TOP; ++k)
+          if (ranked[k].token != greedy.ids[k]) throw std::runtime_error("proxy top 64 mismatch");
+      }
+      const auto logits = m.logits();
+      uint32_t best = UINT32_MAX;
+      double peak = -INFINITY, denom = 0;
+      bool found = false;
+      for (uint32_t k = 0; k < TEXT_PROXY_TOP; ++k) {
+        const auto id = sampled.ids[k];
+        if (id >= logits.size() || greedy.ids[k] != id || !std::isfinite(sampled.logits[k]) ||
+            !std::isfinite(logits[id]) || std::find(sampled.ids, sampled.ids + k, id) != sampled.ids + k)
+          throw std::runtime_error("invalid proxy candidate");
+        maxError = std::max(maxError, std::abs(double(logits[id]) - sampled.logits[k]));
+        if (sampled.logits[k] > peak || (sampled.logits[k] == peak && id < best)) {
+          peak = sampled.logits[k];
+          best = id;
+        }
+        found |= sampled.token == id && sampled.probs[k] > 0;
+      }
+      for (float v : sampled.logits) denom += std::exp((v - peak) / temp);
+      for (uint32_t k = 0; k < TEXT_PROXY_TOP; ++k) {
+        const double prob = std::exp((sampled.logits[k] - peak) / temp) / denom;
+        maxProbError = std::max(maxProbError, std::abs(prob - sampled.probs[k]));
+        if (greedy.probs[k] != float(greedy.ids[k] == best)) throw std::runtime_error("invalid greedy proposal");
+      }
+      if (!found || greedy.token != best || m.argmaxToken() == UINT32_MAX) throw std::runtime_error("proxy sampling mismatch");
+      agree += greedy.token == m.argmaxToken();
+    }
+    std::printf("Proxy %u states, prompt=%zu, agreement=%u/%u (%.2f%%), max logit error=%.9g, "
+                "sum=[%.9f, %.9f], max probability error=%.9g\n",
+                steps, prompt.size(), agree, steps, 100.0 * agree / steps, maxError, minSum, maxSum, maxProbError);
+    for (const auto &[name, t] : times)
+      std::printf("  %-28s %.2f us GPU%s\n", name.c_str(),
+                  t * 1e6 / (name.starts_with("text_proxy") ? std::min(16u, steps) : steps),
+                  name.starts_with("text_proxy") ? " (isolated)" : "");
+    return maxError <= 1e-4 && maxProbError <= 1e-5;
+  }
+};
+
+} // namespace splash::model
 
 namespace {
 
@@ -361,6 +607,7 @@ void runLanesTest(metal::MetalBackend &backend, const std::string &path, NemoCho
     ref.prompt.resize(lane ? 2046u : 30u);
     for (uint32_t j = 0; j < ref.prompt.size(); ++j)
       ref.prompt[j] = 1100u + (j * 7919u + 71u * lane) % 6000u;
+    ref.prompt.back() = 71000u + lane;
     ref.pages.resize((ref.prompt.size() + steps + pageSize - 1) / pageSize);
     std::iota(ref.pages.begin(), ref.pages.end(), nextPage);
     nextPage += static_cast<uint32_t>(ref.pages.size());
@@ -447,7 +694,8 @@ void runLanesTest(metal::MetalBackend &backend, const std::string &path, NemoCho
         } else if (speculate && both) {
           depth = std::min(steps - done[lane] - 1, lane == (cycle & 1u) ? 1u : 2u);
         }
-        batch[width++] = {lane, {in.data(), supplied}, ref.pages, NEMO_ALLOW_ALL, depth};
+        batch[width++] = {lane, {in.data(), supplied}, ref.pages, NEMO_ALLOW_ALL, depth, 0, 0.8f,
+                          1000ULL * lane + cycle * 4ULL};
       }
       std::array<std::vector<uint8_t>, 2> before;
       const bool discard = speculate && cycle < 2;
@@ -457,6 +705,16 @@ void runLanesTest(metal::MetalBackend &backend, const std::string &path, NemoCho
       const bool verify = cmd.verify;
       if (verify) model.finishVerify(cmd);
       else (void)model.finishChunk(cmd);
+      if (model.hasMtpProposalDist()) {
+        for (const auto &in : std::span(batch).first(width)) {
+          for (uint32_t j = 0; j < in.mtpDepth; ++j) {
+            const auto d = model.mtpProposalDist(j, in.lane);
+            check(d.token == model.draftedToken(j, in.lane) &&
+                  std::abs(std::accumulate(d.probs.begin(), d.probs.end(), 0.0) - 1.0) < 1e-5,
+                  "proposal distribution", in.lane, cycle);
+          }
+        }
+      }
       if (discard) {
         check(verify && cmd.rows == (cycle ? 7u : 8u), "packed rows", 0, cycle);
         for (uint32_t lane : {0u, 1u}) {
@@ -693,8 +951,10 @@ bool runMtpBench(NemoChonkModel &model, const std::vector<uint32_t> &benchPrompt
     std::vector<uint8_t> snap(model.stateSnapshotBytes());
     model.captureState(snap);
 
-    // Warmup MTP verify pipeline on throwaway step before timing.
-    {
+    const bool compare = model.hasMtpProposalDist();
+    for (uint32_t mode = 0; mode <= uint32_t(compare); ++mode) {
+      NemoProxyBenchmark::enable(model, mode != 0);
+      model.restoreState(basePos, snap);
       auto cmd = model.submitVerifyMtp(seedTok, 2u, {}, ~0u);
       model.finishVerify(cmd);
       model.commitVerify(1u);
@@ -705,85 +965,88 @@ bool runMtpBench(NemoChonkModel &model, const std::vector<uint32_t> &benchPrompt
     std::vector<uint32_t> refSeq;
 
     for (uint32_t depth = 0; depth <= 3u; ++depth) {
-      std::vector<double> wallMs;
-      double lastAcceptRate = 0.0;
-      double lastCycleAcc = 1.0;
-      uint32_t exactMatches = 0;
+      for (uint32_t mode = 0; mode <= uint32_t(compare && depth); ++mode) {
+        NemoProxyBenchmark::enable(model, mode != 0);
+        std::vector<double> wallMs;
+        double lastAcceptRate = 0.0;
+        double lastCycleAcc = 1.0;
+        uint32_t exactMatches = 0;
 
-      for (uint32_t r = 0; r < kRepeats; ++r) {
-        model.restoreState(basePos, snap);
-        uint32_t tok = seedTok;
-        uint32_t emitted = 0;
-        uint32_t draftedTotal = 0;
-        uint32_t acceptedDraft = 0;
-        uint32_t cycles = 0;
-        std::vector<uint32_t> seq;
-        seq.reserve(kGenTokens);
+        for (uint32_t r = 0; r < kRepeats; ++r) {
+          model.restoreState(basePos, snap);
+          uint32_t tok = seedTok;
+          uint32_t emitted = 0;
+          uint32_t draftedTotal = 0;
+          uint32_t acceptedDraft = 0;
+          uint32_t cycles = 0;
+          std::vector<uint32_t> seq;
+          seq.reserve(kGenTokens);
 
-        const auto t0 = Clock::now();
-        if (depth == 0u) {
-          for (uint32_t s = 0; s < kGenTokens; ++s) {
-            (void)model.decode(tok);
-            seq.push_back(tok);
-            tok = model.argmaxTokenAt(0);
-          }
-          emitted = kGenTokens;
-          cycles = kGenTokens;
-        } else {
-          while (emitted < kGenTokens) {
-            auto cmd = model.submitVerifyMtp(tok, depth, {}, ~0u);
-            model.finishVerify(cmd);
-            draftedTotal += depth;
-            seq.push_back(tok);
-            uint32_t accepted = 1u;
-            uint32_t nextAnchor = UINT32_MAX;
-            bool stopCycle = false;
-            for (uint32_t j = 0; j < depth; ++j) {
-              const uint32_t next = model.argmaxTokenAt(j);
-              if (next != model.draftedToken(j)) {
-                nextAnchor = next;
-                stopCycle = true;
-                break;
-              }
-              if (emitted + accepted >= kGenTokens) {
-                stopCycle = true;
-                break;
-              }
-              seq.push_back(next);
-              ++accepted;
-              ++acceptedDraft;
-            }
-            if (!stopCycle) {
-              nextAnchor = model.argmaxTokenAt(depth);
-            }
-            model.commitVerify(accepted);
-            emitted += accepted;
-            tok = nextAnchor;
-            ++cycles;
-          }
-        }
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        wallMs.push_back(ms);
-
-        if (r == 0u) {
+          const auto t0 = Clock::now();
           if (depth == 0u) {
-            refSeq = seq;
-            exactMatches = kGenTokens;
+            for (uint32_t s = 0; s < kGenTokens; ++s) {
+              (void)model.decode(tok);
+              seq.push_back(tok);
+              tok = model.argmaxTokenAt(0);
+            }
+            emitted = kGenTokens;
+            cycles = kGenTokens;
           } else {
-            for (size_t i = 0; i < std::min(seq.size(), refSeq.size()); ++i) {
-              if (seq[i] == refSeq[i]) ++exactMatches;
+            while (emitted < kGenTokens) {
+              auto cmd = model.submitVerifyMtp(tok, depth, {}, ~0u);
+              model.finishVerify(cmd);
+              draftedTotal += depth;
+              seq.push_back(tok);
+              uint32_t accepted = 1u;
+              uint32_t nextAnchor = UINT32_MAX;
+              bool stopCycle = false;
+              for (uint32_t j = 0; j < depth; ++j) {
+                const uint32_t next = model.argmaxTokenAt(j);
+                if (next != model.draftedToken(j)) {
+                  nextAnchor = next;
+                  stopCycle = true;
+                  break;
+                }
+                if (emitted + accepted >= kGenTokens) {
+                  stopCycle = true;
+                  break;
+                }
+                seq.push_back(next);
+                ++accepted;
+                ++acceptedDraft;
+              }
+              if (!stopCycle) {
+                nextAnchor = model.argmaxTokenAt(depth);
+              }
+              model.commitVerify(accepted);
+              emitted += accepted;
+              tok = nextAnchor;
+              ++cycles;
             }
           }
-          lastAcceptRate = draftedTotal ? (100.0 * double(acceptedDraft) / double(draftedTotal)) : 0.0;
-          lastCycleAcc = cycles ? (double(emitted) / double(cycles)) : 1.0;
+          const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+          wallMs.push_back(ms);
+
+          if (r == 0u) {
+            if (depth == 0u) {
+              refSeq = seq;
+              exactMatches = kGenTokens;
+            } else {
+              for (size_t i = 0; i < std::min(seq.size(), refSeq.size()); ++i) {
+                if (seq[i] == refSeq[i]) ++exactMatches;
+              }
+            }
+            lastAcceptRate = draftedTotal ? (100.0 * double(acceptedDraft) / double(draftedTotal)) : 0.0;
+            lastCycleAcc = cycles ? (double(emitted) / double(cycles)) : 1.0;
+          }
         }
+        const double medMs = medianOf(wallMs);
+        const double tokPerSec = (double(kGenTokens) * 1000.0) / medMs;
+        const double msPerTok = medMs / double(kGenTokens);
+        if (exactMatches != kGenTokens) allOk = false;
+        std::printf("    depth=%u %-6s %.2f tok/s (%.2f ms/tok) | accept=%.1f%% avg_step=%.2f | parity=%u/%u\n",
+                    depth, depth ? (mode ? "proxy" : "full") : "target", tokPerSec, msPerTok, lastAcceptRate, lastCycleAcc, exactMatches, kGenTokens);
       }
-      const double medMs = medianOf(wallMs);
-      const double tokPerSec = (double(kGenTokens) * 1000.0) / medMs;
-      const double msPerTok = medMs / double(kGenTokens);
-      if (depth == 1u && exactMatches != kGenTokens) allOk = false;
-      std::printf("    depth=%u: %.2f tok/s (%.2f ms/tok) | accept=%.1f%% avg_step=%.2f | parity=%u/%u\n",
-                  depth, tokPerSec, msPerTok, lastAcceptRate, lastCycleAcc, exactMatches, kGenTokens);
     }
   }
   return allOk;
@@ -796,7 +1059,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::fprintf(stderr, "usage: %s METALLIB GGUF_PATH [--parity REF] [--bench PROMPTS] "
-                             "[--repeats N] [--n-predict N] [--out JSON] [--lanes2-test] [--profile] [--chunk N] [--int8]\n",
+                             "[--repeats N] [--n-predict N] [--out JSON] [--lanes2-test] [--route-test] [--proxy-restore-test] [--proxy-test] [--mtp-bench] [--mtp-prompts JSON] [--profile] [--chunk N] [--int8]\n",
                      argv[0]);
         return 2;
       }
@@ -808,7 +1071,7 @@ int main(int argc, char **argv) {
       bool doProfile = false;
       bool doVerifyTest = false;
       bool lanesTest = false;
-      bool doMtpBench = false;
+      bool doMtpBench = false, doProxyTest = false, doRouteTest = false, doRestoreTest = false;
       NemoChonkOptions opts{};
 
       for (int i = 3; i < argc; ++i) {
@@ -850,6 +1113,9 @@ int main(int argc, char **argv) {
         else if (arg == "--profile") doProfile = true;
         else if (arg == "--lanes2-test") lanesTest = true;
         else if (arg == "--verify-test") doVerifyTest = true;
+        else if (arg == "--proxy-restore-test") doRestoreTest = true;
+        else if (arg == "--route-test") doRouteTest = true;
+        else if (arg == "--proxy-test") doProxyTest = true;
         else if (arg == "--mtp-bench") doMtpBench = true;
         else if (arg == "--mtp-prompts" && i + 1 < argc) mtpPromptsPath = argv[++i];
         else {
@@ -883,6 +1149,8 @@ int main(int argc, char **argv) {
                   double(mem.deviceCurrentAllocatedBytes) / (1024.0 * 1024.0 * 1024.0));
 
       int exitCode = 0;
+      if (doRouteTest) NemoProxyBenchmark::routeTest(model);
+      if (doRestoreTest) NemoProxyBenchmark::restoreTest(model);
       if (!parityPath.empty()) {
         if (!runParity(model, parityPath)) exitCode = 1;
       }
@@ -892,14 +1160,15 @@ int main(int argc, char **argv) {
       if (doVerifyTest) {
         if (!runVerifyTest(model)) exitCode = 1;
       }
-      if (doMtpBench) {
+      if (doMtpBench || doProxyTest) {
         std::vector<uint32_t> mtpPrompt;
         const std::string &srcPath = !mtpPromptsPath.empty() ? mtpPromptsPath : benchPath;
         if (!srcPath.empty()) {
           NSDictionary *p = loadJsonFile(srcPath);
           mtpPrompt = readTokenArray(p[@"6000"]);
         }
-        if (!runMtpBench(model, mtpPrompt)) exitCode = 1;
+        if (doProxyTest && !NemoProxyBenchmark::test(model, mtpPrompt, nPredict)) exitCode = 1;
+        if (doMtpBench && !runMtpBench(model, mtpPrompt)) exitCode = 1;
       }
       if (doProfile) {
         std::vector<uint32_t> profPrompt;

@@ -54,6 +54,30 @@ uint64_t alignUp(uint64_t v, uint64_t align = kAlign) noexcept {
   return (v + align - 1) & ~(align - 1);
 }
 
+struct ProxyLayout {
+  explicit ProxyLayout(uint32_t lanes)
+      : rows(TEXT_PROXY_BASE_ROWS + uint64_t{lanes} * TEXT_PROXY_CTX_ROWS),
+        codes(rows * TEXT_PROXY_GPS * 16), scales(rows * TEXT_PROXY_GPS * 4),
+        image(alignUp(codes + scales + rows * sizeof(uint32_t), 16384)),
+        pairs(uint64_t{lanes} * TEXT_PROXY_CTX_ROWS * 8), scratch(lanes * sizeof(TextProxyScratch)),
+        workspace(alignUp(pairs + scratch + lanes * 3 * sizeof(TextProxySampleDist), 16384)) {}
+  uint64_t rows, codes, scales, image, pairs, scratch, workspace;
+
+  void bind(ops::resident::TextProxyBuffers &b, const metal::MetalBuffer &weights) const {
+    b.codes = weights.view(0, codes);
+    b.scales = weights.view(codes, scales);
+    b.ids = weights.view(codes + scales, rows * sizeof(uint32_t));
+  }
+};
+
+// SplitMix64 with a distinct counter for each draft rank.
+float proxyDraw(uint64_t seed, uint32_t rank) {
+  uint64_t z = seed + (rank + 1u) * 0x9e3779b97f4a7c15ULL;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return static_cast<float>((z ^ (z >> 31)) >> 40) * 0x1p-24f;
+}
+
 uint32_t requireU32(const GgufFile &file, std::string_view key) {
   if (const auto v = file.metadata().integerValue(key)) return static_cast<uint32_t>(*v);
   if (const auto arr = file.numericArray(key)) {
@@ -236,11 +260,14 @@ uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoKv
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
   const uint64_t visionBytes = hasVision ? (4000ULL << 20) : 0ULL;
   const uint64_t dflashWindowBytes = hasDFlash ? ops::DraftAttention::contextWindowBytes(3072u) : 0ULL;
-  const uint64_t snapshot = kGdpBytes + (useMtp ? 3072 * sizeof(uint16_t) : 0) + dflashWindowBytes;
+  const bool proxy = useMtp && !envDisables("SPLASH_NEMO_PROXY");
+  const ProxyLayout layout(lanes);
+  const uint64_t proxyBytes = proxy ? layout.image + layout.workspace + lanes * sizeof(ProxyRing) : 0;
+  const uint64_t snapshot = (proxy ? sizeof(ProxyRing) : 0) + kGdpBytes + (useMtp ? 3072 * sizeof(uint16_t) : 0) + dflashWindowBytes;
   const uint64_t extra = lanes > 1 ? snapshot + pages * sizeof(uint32_t) + 2 * vocabulary * sizeof(float) : 0;
   const uint64_t dflashExtra = hasDFlash ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0ULL;
   return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + 33 * snapshot + extra + kvBytes + scoreBytes + visionBytes +
-         dflashExtra;
+         dflashExtra + proxyBytes;
 }
 
 uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, NemoKvFormat format,
@@ -530,6 +557,9 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
   modelSourcePath_ = ggufPath;
   loadWeights(ggufPaths);
   allocateStateAndScratch();
+  if (hasMtp_ && !envDisables("SPLASH_NEMO_PROXY") && lmHead_.inputSize == TEXT_PROXY_WIDTH &&
+      lmHead_.outputSize == vocabulary && lmHead_.blocks().segments.front().formatId == GGUF_FMT_Q80)
+    initProxy();
   initAneMixer();
   initAneFfn();
   for (uint32_t i = 0; i < options.lanes; ++i) reset(i);
@@ -1117,6 +1147,62 @@ void NemoChonkModel::loadMtpWeights() {
   }
 }
 
+void NemoChonkModel::initProxy() {
+  const ProxyLayout layout(options_.lanes);
+  auto work = backend_.allocateBuffer(layout.workspace, metal::BufferStorage::Shared, "nemochonk/proxy-work");
+  scratchBytes_ += work.allocatedBytes();
+  proxy_.pairs = work.view(0, layout.pairs);
+  proxy_.scratch = work.view(layout.pairs, layout.scratch);
+  proxy_.dist = work.view(layout.pairs + layout.scratch, options_.lanes * 3 * sizeof(TextProxySampleDist));
+
+  // WeightImages restores in load order, after the Q8 planes are resident.
+  auto image = weightMemory_->storage().loadBuffer("nemochonk/proxy", layout.image,
+      [this, layout](std::span<uint8_t>, const metal::MetalBuffer &buffer) {
+        ops::resident::TextProxyBuffers b;
+        layout.bind(b, buffer);
+        b.pairs = proxy_.pairs;
+        std::memset(b.ids.contents(), 0xff, b.ids.sizeBytes());
+        metal::CommandGraph graph;
+        ops::resident::addProxyPack(graph, lmHead_, b, TEXT_PROXY_BASE_ROWS, true);
+        static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
+      });
+  layout.bind(proxy_, image);
+  weightBytes_ += image.allocatedBytes();
+  useProxy_ = true;
+}
+
+void NemoChonkModel::ProxyRing::note(std::span<const uint32_t> tokens) {
+  for (uint32_t tok : tokens) {
+    if (tok < TEXT_PROXY_BASE_ROWS || tok >= vocabulary) continue;
+    if (std::find(ids.begin(), ids.begin() + count, tok) != ids.begin() + count) continue;
+    ids[cursor] = tok;
+    cursor = (cursor + 1u) % TEXT_PROXY_CTX_ROWS;
+    count = std::min(count + 1u, TEXT_PROXY_CTX_ROWS);
+  }
+}
+
+void NemoChonkModel::stageProxy(metal::CommandGraph &graph, std::span<const NemoDecodeLane> batch,
+                                TextProxyParams &params) {
+  auto *pairs = static_cast<uint32_t *>(proxy_.pairs.contents());
+  const auto *packed = static_cast<const uint32_t *>(proxy_.ids.contents());
+  uint32_t count = 0;
+  for (const auto &in : batch) {
+    if (!in.mtpDepth) continue;
+    // Include the anchor now, but commit it only if verification accepts it.
+    auto ring = lanes_[in.lane].ring;
+    ring.note(in.tokens);
+    params.row[in.lane].active = TEXT_PROXY_BASE_ROWS + ring.count;
+    for (uint32_t i = 0; i < ring.count; ++i) {
+      const uint row = TEXT_PROXY_BASE_ROWS + in.lane * TEXT_PROXY_CTX_ROWS + i;
+      if (packed[row] == ring.ids[i]) continue;
+      pairs[2 * count] = row;
+      pairs[2 * count + 1] = ring.ids[i];
+      ++count;
+    }
+  }
+  if (count) ops::resident::addProxyPack(graph, lmHead_, proxy_, count, false);
+}
+
 void NemoChonkModel::allocateStateAndScratch() {
   const auto allocState = [&](uint64_t bytes, const std::string &label) {
     metal::MetalBuffer b = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
@@ -1582,14 +1668,14 @@ void NemoChonkModel::initAneFfn() {
 
 void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows, bool packed) const {
   addShortcutMoeWeights(graph, l.expProbsB, l.router, l.latentDown, l.latentUp, l.expertChunks, l.ffnRoutedNorm,
-                        l.routedUp.formatId, l.routedDown.formatId, rows, packed);
+                        l.routedUp.formatId, l.routedDown.formatId, rows, packed, false);
 }
 
 void NemoChonkModel::addShortcutMoeWeights(metal::CommandGraph &graph, const metal::MetalBuffer &expProbsB,
                                            const ops::QuantizedSegment &router, const ops::Projection &latentDown,
                                            const ops::Projection &latentUp, const ops::ExpertChunks &expertChunks,
                                            const metal::MetalBuffer &ffnRoutedNorm, uint32_t upFmt, uint32_t dnFmt,
-                                           uint32_t rows, bool packed) const {
+                                           uint32_t rows, bool packed, bool draft) const {
   const uint32_t H = config_.hidden;
   const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
 
@@ -1604,10 +1690,14 @@ void NemoChonkModel::addShortcutMoeWeights(metal::CommandGraph &graph, const met
       uint64_t{rows} * config_.expertsPerToken / tileRows + config_.experts,
       uint64_t{rows} * config_.expertsPerToken));
 
-  ops::resident::addBiasedRouteAndGroup(
-      graph, moeScratch_, expProbsB, slotTable_,
-      MoeBiasedRouteParams{{rows, H, config_.experts, config_.expertsPerToken}, config_.routedScale},
-      MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0});
+  if (draft && useProxy_ && rows <= 8 && config_.experts == 512 && config_.expertsPerToken == 10) {
+    ops::resident::addLatentRoutesGroup(graph, moeScratch_, expProbsB, {rows, upCols, dnCols, config_.routedScale});
+  } else {
+    ops::resident::addBiasedRouteAndGroup(
+        graph, moeScratch_, expProbsB, slotTable_,
+        MoeBiasedRouteParams{{rows, H, config_.experts, config_.expertsPerToken}, config_.routedScale},
+        MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0});
+  }
 
   addLinear(graph, shortcutOut_, latentDown, moeLatent_, rows, {}, packed);
   ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, slotTable_, expertScales_, expertChunks,
@@ -1629,6 +1719,8 @@ void NemoChonkModel::reset(uint32_t lane) {
   }
   auto *pages = static_cast<uint32_t *>(state.pages.contents());
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
+  state.ring = {};
+  state.mtpDrafted = 0;
   state.position = 0;
   state.pending = 0;
   state.dflashDrafted = 0;
@@ -1759,6 +1851,7 @@ uint64_t NemoChonkModel::stateSnapshotBytes() const noexcept {
   }
   if (hasMtp_) {
     total += lanes_.front().prevReadout.sizeBytes();
+    if (proxy_.dist) total += sizeof(ProxyRing);
   }
   if (hasDFlash_) {
     total += lanes_.front().draftWindow->buffer().sizeBytes();
@@ -1785,6 +1878,10 @@ void NemoChonkModel::captureState(std::span<uint8_t> dst, uint32_t lane) const {
   if (hasMtp_) {
     std::memcpy(dst.data() + off, state.prevReadout.contents(), state.prevReadout.sizeBytes());
     off += state.prevReadout.sizeBytes();
+    if (proxy_.dist) {
+      std::memcpy(dst.data() + off, &state.ring, sizeof(ProxyRing));
+      off += sizeof(ProxyRing);
+    }
   }
   if (hasDFlash_) {
     const auto &win = state.draftWindow->buffer();
@@ -1814,6 +1911,22 @@ void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> sr
   if (hasMtp_) {
     std::memcpy(state.prevReadout.contents(), src.data() + off, state.prevReadout.sizeBytes());
     off += state.prevReadout.sizeBytes();
+    state.mtpDrafted = 0;
+    if (proxy_.dist) {
+      ProxyRing ring;
+      std::memcpy(&ring, src.data() + off, sizeof(ring));
+      if (ring.count > TEXT_PROXY_CTX_ROWS || ring.cursor >= TEXT_PROXY_CTX_ROWS ||
+          (ring.count < TEXT_PROXY_CTX_ROWS && ring.cursor != ring.count))
+        throw std::invalid_argument("invalid proxy snapshot");
+      state.ring = {};
+      for (uint32_t i = 0; i < ring.count; ++i) {
+        const uint32_t tok = ring.ids[(ring.cursor + TEXT_PROXY_CTX_ROWS - ring.count + i) % TEXT_PROXY_CTX_ROWS];
+        state.ring.note({&tok, 1});
+      }
+      if (state.ring.count != ring.count) throw std::invalid_argument("invalid proxy tokens");
+      state.ring = ring;
+      off += sizeof(ring);
+    }
   }
   if (hasDFlash_) {
     const auto &win = state.draftWindow->buffer();
@@ -2045,7 +2158,7 @@ void NemoChonkModel::addMtpPredict(metal::CommandGraph &graph, const metal::Meta
   addLinear(graph, denseInter_, mtp_.sharedDown, subUpdate_, rows, {}, packed);
 
   addShortcutMoeWeights(graph, mtp_.expProbsB, mtp_.router, mtp_.latentDown, mtp_.latentUp, mtp_.expertChunks,
-                        mtp_.ffnRoutedNorm, mtp_.routedUp.formatId, mtp_.routedDown.formatId, rows, packed);
+                        mtp_.ffnRoutedNorm, mtp_.routedUp.formatId, mtp_.routedDown.formatId, rows, packed, true);
   ops::resident::addBf16AddInplace(graph, subUpdate_, routedOut_, uint64_t{rows} * H);
   ops::resident::addBf16AddInplace(graph, mtpResid_, subUpdate_, uint64_t{rows} * H);
   ops::resident::addRmsNorm(graph, mtpResid_, mtp_.sharedHeadNorm, mtpHeadOut_,
@@ -2389,6 +2502,9 @@ NemoPendingCommand NemoChonkModel::submitDecode(std::span<const NemoDecodeLane> 
       if (token >= config_.vocab) throw std::invalid_argument("invalid resident token");
     stagePages(in.lane, count, in.pages);
     cmd.ranges[i] = {in.lane, cmd.rows, count, pos};
+    if (in.mtpDepth && useProxy_ && (!std::isfinite(in.draftTemperature) || in.draftTemperature < 0))
+      throw std::invalid_argument("invalid MTP temperature");
+    lanes_[in.lane].mtpDrafted = in.mtpDepth;
     lanes_[in.lane].dflashDrafted = in.dflashDepth;
     lanes_[in.lane].dflashCommittedInVerify = 0;
     std::copy(in.tokens.begin(), in.tokens.end(), tokens + cmd.rows);
@@ -2482,13 +2598,20 @@ NemoPendingCommand NemoChonkModel::submitDecode(std::span<const NemoDecodeLane> 
   std::array<uint32_t, 2> order{0, 1};
   if (cmd.width == 2 && batch[1].mtpDepth > batch[0].mtpDepth) std::swap(order[0], order[1]);
   std::array<NemoRows, maxLanes> work{};
+  TextProxyParams active{};
+  if (useProxy_ && batch[order[0]].mtpDepth) stageProxy(graph, batch, active);
   for (uint32_t j = 0; j < batch[order[0]].mtpDepth; ++j) {
+    TextProxyParams params{};
     std::array<uint32_t, maxLanes> draftMasks{};
     uint32_t n = 0;
     while (n < cmd.width && batch[order[n]].mtpDepth > j) {
       const auto &r = cmd.ranges[order[n]];
       work[n] = {r.lane, n, 1, r.position + j};
-      draftMasks[n] = batch[order[n]].allowMask;
+      const auto &in = batch[order[n]];
+      draftMasks[n] = in.allowMask;
+      if (useProxy_)
+        params.row[n] = {r.lane, active.row[r.lane].active, in.allowMask, r.offset + j + 1u,
+                         r.lane * 3u + j, in.draftTemperature, proxyDraw(in.draftSeed, j)};
       if (!j && cmd.width > 1)
         ops::resident::addPackMtpCache(graph, tokensBuf_, lastNormOut_, lanes_[r.lane].prevReadout,
                                        mtpCacheTokens_, mtpCacheHidden_, {1, 0, config_.hidden, r.offset, n});
@@ -2497,6 +2620,10 @@ NemoPendingCommand NemoChonkModel::submitDecode(std::span<const NemoDecodeLane> 
     const bool direct = !j && cmd.width == 1;
     const auto &hidden = direct ? lanes_[work[0].lane].prevReadout : (j ? mtpHeadOut_ : mtpCacheHidden_);
     addMtpPredict(graph, direct ? tokensBuf_ : mtpCacheTokens_, hidden, {work.data(), n}, n, false);
+    if (useProxy_) {
+      ops::resident::addProxyProposal(graph, lmHead_, proxy_, mtpHeadOut_, tokensBuf_, mtpCacheTokens_, params, n);
+      continue;
+    }
     addLinear(graph, mtpHeadOut_, lmHead_, logitsF32_, n);
     ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, {draftMasks.data(), n}, kArgmaxGroups);
     for (uint32_t i = 0; i < n; ++i)
@@ -2555,6 +2682,8 @@ NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
       state.pendingContextStart = state.position;
       state.pendingContextRows = r.count;
     }
+    if (proxy_.dist)
+      state.ring.note({static_cast<const uint32_t *>(tokensBuf_.contents()) + r.offset, r.count});
     state.position += r.count;
   }
   return {t.gpuSeconds, t.wallSeconds};
@@ -2592,6 +2721,12 @@ void NemoChonkModel::captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst
     const auto *src = static_cast<const uint8_t *>(lastNormOut_.contents());
     std::memcpy(dst.data() + off, src + size_t{physRow} * rowBytes, rowBytes);
     off += rowBytes;
+    if (proxy_.dist) {
+      auto ring = state.ring;
+      ring.note({static_cast<const uint32_t *>(tokensBuf_.contents()) + state.offset, rowIndex + 1u});
+      std::memcpy(dst.data() + off, &ring, sizeof(ring));
+      off += sizeof(ring);
+    }
   }
   if (hasDFlash_) {
     const uint32_t wantCommitted = rowIndex + 1u;
@@ -2639,10 +2774,22 @@ void NemoChonkModel::commitVerify(uint32_t acceptedRows, uint32_t lane) {
       }
       state.dflashCommittedInVerify = 0;
     }
+    if (proxy_.dist)
+      state.ring.note({static_cast<const uint32_t *>(tokensBuf_.contents()) + state.offset, acceptedRows});
     state.position += acceptedRows;
   }
   state.pending = 0;
+  state.mtpDrafted = 0;
   state.dflashDrafted = 0;
+}
+
+NemoDFlashProposalDist NemoChonkModel::mtpProposalDist(uint32_t index, uint32_t lane) const {
+  const auto &state = lanes_.at(lane);
+  if (!useProxy_ || !state.pending || index >= state.mtpDrafted) throw std::out_of_range("MTP proposal index");
+  const auto &d = static_cast<const TextProxySampleDist *>(proxy_.dist.contents())[lane * 3u + index];
+  if (d.count != TEXT_PROXY_TOP || d.token != draftedToken(index, lane))
+    throw std::runtime_error("invalid MTP proposal");
+  return {d.token, {d.ids, d.count}, {d.probs, d.count}};
 }
 
 uint32_t NemoChonkModel::dflashProposalCount(uint32_t lane) const {

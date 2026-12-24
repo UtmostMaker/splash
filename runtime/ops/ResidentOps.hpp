@@ -16,6 +16,17 @@ namespace splash::ops {
 // ReLU^2, and parallel argmax).
 namespace resident {
 
+struct TextProxyBuffers final {
+  metal::MetalBuffer codes, scales, ids, pairs, scratch, dist;
+};
+
+void addProxyPack(metal::CommandGraph &graph, const Projection &head, const TextProxyBuffers &b,
+                  uint32_t count, bool sequential);
+
+void addProxyProposal(metal::CommandGraph &graph, const Projection &head, const TextProxyBuffers &b,
+                      const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
+                      const metal::MetalBuffer &next, const TextProxyParams &params, uint32_t rows);
+
 void addBatchColumns(metal::CommandGraph &graph, const Linear &decode, const metal::MetalBuffer &input,
                      const Projection &proj, const metal::MetalBuffer &output, const LinearScratch &scratch,
                      uint32_t rows);
@@ -128,6 +139,9 @@ void addDsaMqaPrefillBf16(metal::CommandGraph &graph, const metal::MetalBuffer &
                           const NemoDsaMqaParams &params);
 
 void addClampedRelu2(metal::CommandGraph &graph, const metal::MetalBuffer &buf, const NemoClampedRelu2Params &params);
+
+void addLatentRoutesGroup(metal::CommandGraph &graph, const MoeScratch &scratch, const metal::MetalBuffer &bias,
+                          const MoeLatentParams &params);
 
 void addBiasedRouteAndGroup(metal::CommandGraph &graph, const MoeScratch &scratch, const metal::MetalBuffer &bias,
                             const metal::MetalBuffer &slotTable, const MoeBiasedRouteParams &routeParams,

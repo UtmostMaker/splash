@@ -22,6 +22,11 @@
 #define SPLASH_MOE_EXPERT_SLOTS 256u
 #define SPLASH_MOE_WIDE_EXPERT_SLOTS 512u
 
+struct MoeLatentParams {
+  uint32_t rows, up, down;
+  float scale;
+};
+
 struct MoeRouteParams {
   uint32_t rows;
   uint32_t input_size;

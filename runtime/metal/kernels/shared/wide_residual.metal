@@ -1,4 +1,4 @@
-#include "metal/abi/NemoChonk.h"
+#include "metal/kernels/common/token_allowed.h"
 #include "metal/kernels/common/rms_inverse.h"
 
 #include <metal_stdlib>
@@ -318,15 +318,6 @@ kernel void nemo_moe_combine_rmsnorm(device const bfloat *expert_output [[buffer
   for (uint d = tid; d < p.hidden_size; d += 256) {
     dst[d] = bfloat(float(dst[d]) * inv * norm_w[d]);
   }
-}
-
-inline bool nemo_token_allowed(uint id, uint allow_mask) {
-  if (id >= 1000u || (allow_mask & NEMO_ALLOW_ALL)) return true;
-  if (id == 2u) return (allow_mask & NEMO_ALLOW_END) != 0u;
-  if (id == 35u) return (allow_mask & NEMO_ALLOW_END_THINK) != 0u;
-  if (id == 9u) return (allow_mask & NEMO_ALLOW_CALL) != 0u;
-  if (id == 32u) return (allow_mask & NEMO_ALLOW_ARGS) != 0u;
-  return false;
 }
 
 // Multi-threadgroup vectorized GPU argmax over FP32 logits [rows, vocab] -> partial {val, idx} per (row, TG).

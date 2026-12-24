@@ -579,3 +579,75 @@ kernel void moe_combine_convolution(
   short_convolution_output(at, taps, state_in, residual, output, p, c, packed, tree[packed].ancestors,
                            int(tree[packed].depth), combined[row][position.x]);
 }
+
+// One simdgroup per row. At most eight rows give each expert at most one tile.
+kernel void latent_routes_group(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                                device uint *selected [[buffer(2)]], device float *weights [[buffer(3)]],
+                                device MoeTileDescriptor *tiles [[buffer(4)]], device MoeTileCount *count [[buffer(5)]],
+                                device uint *grouped [[buffer(6)]], device uint *inverse [[buffer(7)]],
+                                constant MoeLatentParams &p [[buffer(8)]], uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint routes[80];
+  threadgroup float ordered[80];
+  threadgroup atomic_uint present[16];
+  if (tid < 16) atomic_store_explicit(&present[tid], 0u, memory_order_relaxed);
+  const uint n = p.rows * 10u;
+  if (sg < p.rows) {
+    device const float *row = logits + sg * 512u;
+    float scores[16];
+    for (uint i = 0; i < 16; ++i) {
+      const uint e = lane + 32u * i;
+      scores[i] = splash_sigmoid(row[e]) + bias[e];
+    }
+    for (uint k = 0; k < 10; ++k) {
+      float best = -INFINITY;
+      uint slot = 0;
+      for (uint i = 0; i < 16; ++i) {
+        if (scores[i] > best) {
+          best = scores[i];
+          slot = i;
+        }
+      }
+      const float peak = simd_max(best);
+      const uint winner = simd_min(best == peak ? lane + slot * 32u : ~0u);
+      if (lane == winner % 32u) scores[slot] = -INFINITY;
+      if (!lane) {
+        routes[sg * 10u + k] = winner;
+        ordered[sg * 10u + k] = splash_sigmoid(row[winner]);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < n) {
+    const uint e = routes[tid];
+    selected[tid] = e;
+    atomic_fetch_or_explicit(&present[e / 32u], 1u << (e % 32u), memory_order_relaxed);
+    float sum = 0;
+    for (uint j = 0; j < 10; ++j) sum += ordered[(tid / 10u) * 10u + j];
+    weights[tid] = ordered[tid] / (sum + 1e-20f) * p.scale;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid >= n) return;
+  const uint e = routes[tid];
+  uint first = 0, rank = 0, matches = 0;
+  for (uint i = 0; i < n; ++i) {
+    first += uint(routes[i] < e);
+    rank += uint(routes[i] == e && i < tid);
+    matches += uint(routes[i] == e);
+  }
+  grouped[first + rank] = tid;
+  inverse[tid] = first + rank;
+  uint tile = 0, live = 0;
+  for (uint i = 0; i < 16; ++i) {
+    const uint bits = atomic_load_explicit(&present[i], memory_order_relaxed);
+    live += popcount(bits);
+    if (i < e / 32u) tile += popcount(bits);
+    if (i == e / 32u) tile += popcount(bits & ((1u << (e % 32u)) - 1u));
+  }
+  if (!rank) tiles[tile] = MoeTileDescriptor{e, matches, first};
+  if (!tid) {
+    *count = MoeTileCount{live, live, {p.up, live, 1}, {p.down, live, 1},
+                          {p.up, live, 1}, {p.down, live, 1}, {p.up, 0, 1}, {p.down, 0, 1},
+                          {live * (p.up + p.down), 1, 1}};
+  }
+}

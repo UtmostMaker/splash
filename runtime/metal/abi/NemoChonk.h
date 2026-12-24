@@ -35,6 +35,52 @@ typedef struct {
 #define NEMO_ALLOW_CALL 8u
 #define NEMO_ALLOW_ARGS 16u
 
+#define TEXT_PROXY_BASE_ROWS 32768u
+#define TEXT_PROXY_CTX_ROWS 512u
+#define TEXT_PROXY_ROWS (TEXT_PROXY_BASE_ROWS + TEXT_PROXY_CTX_ROWS)
+#define TEXT_PROXY_WIDTH 3072u
+#define TEXT_PROXY_BLOCKS (TEXT_PROXY_WIDTH / 32u)
+#define TEXT_PROXY_GPS (TEXT_PROXY_BLOCKS / 2u)
+#define TEXT_PROXY_TOP 64u
+#define TEXT_PROXY_LISTS (TEXT_PROXY_ROWS / 256u)
+#define TEXT_PROXY_MERGED ((TEXT_PROXY_LISTS + 31u) / 32u)
+
+typedef struct {
+  uint32_t lane;
+  uint32_t active;
+  uint32_t allow_mask;
+  uint32_t dst;
+  uint32_t slot;
+  float temperature;
+  float uniform_draw;
+} TextProxyRow;
+
+typedef struct {
+  TextProxyRow row[2];
+} TextProxyParams;
+
+typedef struct {
+  uint32_t token;
+  uint32_t count;
+  uint32_t ids[TEXT_PROXY_TOP];
+  float probs[TEXT_PROXY_TOP];
+  float logits[TEXT_PROXY_TOP];
+} TextProxySampleDist;
+
+typedef struct {
+  float score;
+  uint32_t token;
+} TextProxyCandidate;
+
+typedef struct {
+  uint16_t x[TEXT_PROXY_WIDTH];
+  float bias[TEXT_PROXY_BLOCKS];
+  TextProxyCandidate scores[TEXT_PROXY_ROWS];
+  TextProxyCandidate lists[TEXT_PROXY_LISTS * TEXT_PROXY_TOP];
+  TextProxyCandidate merged[TEXT_PROXY_MERGED * TEXT_PROXY_TOP];
+  TextProxyCandidate top[TEXT_PROXY_TOP];
+} TextProxyScratch;
+
 typedef struct {
   uint32_t vocab;
   uint32_t rows;

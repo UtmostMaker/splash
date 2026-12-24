@@ -17,6 +17,7 @@
 #include "ops/MoE.hpp"
 #include "ops/PagedKv.hpp"
 #include "ops/Pixtral.hpp"
+#include "ops/ResidentOps.hpp"
 #include "ops/Vision.hpp"
 #include "ops/Weights.hpp"
 
@@ -205,6 +206,8 @@ public:
   [[nodiscard]] const ops::AneNemoMixer *aneMixer() const noexcept { return aneMixer_.get(); }
   [[nodiscard]] const ops::AneNemoFfn *aneFfn() const noexcept { return aneFfn_.get(); }
   [[nodiscard]] bool hasMtp() const noexcept { return hasMtp_; }
+  [[nodiscard]] bool hasMtpProposalDist() const noexcept { return useProxy_; }
+  [[nodiscard]] NemoDFlashProposalDist mtpProposalDist(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] bool hasDFlash() const noexcept { return hasDFlash_; }
   [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
   [[nodiscard]] NemoDFlashProposalDist dflashProposalDist(uint32_t index, uint32_t lane = 0) const;
@@ -347,7 +350,15 @@ private:
     metal::MetalBuffer embeddings;
   };
 
+  friend struct NemoProxyBenchmark;
+  struct ProxyRing final {
+    uint32_t count = 0, cursor = 0;
+    std::array<uint32_t, TEXT_PROXY_CTX_ROWS> ids{};
+    void note(std::span<const uint32_t> tokens);
+  };
   struct Lane final {
+    ProxyRing ring;
+    uint32_t mtpDrafted = 0;
     std::vector<GdpState> gdp;
     std::vector<ActiveImage> images;
     metal::MetalBuffer pages, prevReadout;
@@ -384,7 +395,7 @@ private:
                              const ops::QuantizedSegment &router, const ops::Projection &latentDown,
                              const ops::Projection &latentUp, const ops::ExpertChunks &expertChunks,
                              const metal::MetalBuffer &ffnRoutedNorm, uint32_t upFmt, uint32_t dnFmt,
-                             uint32_t rows, bool packed) const;
+                             uint32_t rows, bool packed, bool draft) const;
   void addMtpPredict(metal::CommandGraph &graph, const metal::MetalBuffer &tokBuf, const metal::MetalBuffer &hidBuf,
                      std::span<const NemoRows> ranges, uint32_t rows, bool cacheOnly) const;
   void addTargetForward(metal::CommandGraph &graph, uint32_t rows, bool computeLogits, uint32_t logitRows,
@@ -424,6 +435,10 @@ private:
   std::vector<GdpVerifySnap> gdpVerifySnaps_;
   std::vector<DsaState> dsaStates_;
   std::filesystem::path modelSourcePath_;
+  ops::resident::TextProxyBuffers proxy_;
+  bool useProxy_ = false;
+  void initProxy();
+  void stageProxy(metal::CommandGraph &graph, std::span<const NemoDecodeLane> batch, TextProxyParams &params);
   bool hasMtp_ = false;
   bool hasDFlash_ = false;
   MtpWeights mtp_{};
