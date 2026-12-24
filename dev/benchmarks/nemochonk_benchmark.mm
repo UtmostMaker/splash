@@ -4,7 +4,7 @@
 //   nemochonk-benchmark METALLIB GGUF_PATH
 //     [--parity REF_JSON]
 //     [--bench PROMPTS_JSON] [--repeats N] [--n-predict N] [--out OUT_JSON]
-//     [--lanes2-test] [--route-test] [--proxy-restore-test] [--proxy-test] [--mtp-bench] [--mtp-prompts JSON] [--profile] [--chunk N] [--max-seq N] [--int8]
+//     [--lanes2-test] [--linear-bench] [--route-test] [--proxy-restore-test] [--proxy-test] [--mtp-bench] [--mtp-prompts JSON] [--profile] [--chunk N] [--max-seq N] [--int8]
 
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
@@ -44,6 +44,191 @@ struct NemoProxyBenchmark {
     m.useProxy_ = enabled;
   }
 
+  // Compare complete target logits and committed state from the same sparse prefix.
+  static bool targetParity(NemoChonkModel &m) {
+    const uint32_t page = std::min(3072u, m.options_.maxSeqLen - 8) / kv::kPageTokens;
+    const uint32_t prefix = page * kv::kPageTokens;
+    std::vector<uint32_t> prompt(prefix);
+    for (uint32_t j = 0; j < prefix; ++j) prompt[j] = 1032u + (7919u * j) % 100000u;
+    const bool saved = m.fastTarget_;
+    m.fastTarget_ = false;
+    m.reset();
+    m.prefill(prompt);
+    std::vector<uint8_t> base(m.stateSnapshotBytes()), reference(base.size()), result(base.size());
+    std::vector<std::byte> pageRef(m.kvPageBytes()), pageResult(pageRef.size());
+    m.captureState(base);
+    bool pass = true;
+    for (uint32_t n = 1; n <= 8; ++n) {
+      std::vector<uint32_t> tokens(n), masks(n, NEMO_ALLOW_ALL);
+      for (uint32_t j = 0; j < n; ++j) tokens[j] = 1500u + 977u * j;
+      std::vector<float> logits(size_t{n} * m.config_.vocab);
+      bool same = true;
+      for (bool fast : {false, true}) {
+        m.fastTarget_ = fast;
+        m.restoreState(prefix, base);
+        m.clearPage(page);
+        if (n == 1) m.decode(tokens.front());
+        else {
+          auto cmd = m.submitVerify(tokens, {}, masks);
+          m.finishVerify(cmd);
+          m.commitVerify(n);
+        }
+        m.captureState(fast ? result : reference);
+        m.readPage(page, fast ? pageResult : pageRef);
+        for (uint32_t j = 0; j < n; ++j) {
+          const auto row = m.logitsAt(j);
+          auto *ref = logits.data() + j * row.size();
+          if (!fast) std::memcpy(ref, row.data(), row.size_bytes());
+          else if (std::memcmp(ref, row.data(), row.size_bytes())) same = false;
+          if (m.argmaxTokenAt(j) == UINT32_MAX) same = false;
+        }
+      }
+      std::printf("Target P=%u N=%u logits=%s state=%s KV=%s\n", prefix, n, same ? "PASS" : "FAIL",
+                  result == reference ? "PASS" : "FAIL", pageResult == pageRef ? "PASS" : "FAIL");
+      pass &= same && result == reference && pageResult == pageRef;
+    }
+    m.fastTarget_ = saved;
+    m.reset();
+    return pass;
+  }
+
+  static bool linearBench(NemoChonkModel &m, uint32_t repeats) {
+    if (m.backend_.capabilities().appleGpuFamily != 8 || !repeats ||
+        m.options_.maxChunkRows < 8 || m.options_.maxSeqLen < kv::kPageTokens + 8)
+      throw std::invalid_argument("linear-bench needs Apple8, positive repeats and room for one page plus eight rows");
+    struct Case {
+      uint32_t layer;
+      const ops::Projection *a, *b;
+      float clamp;
+    };
+    std::map<std::string, std::vector<Case>> shapes;
+    for (uint32_t i = 0; i < m.layers_.size(); ++i) {
+      const auto &l = m.layers_[i];
+      const auto add = [&](std::string name, const ops::Projection &a, const ops::Projection *b = nullptr,
+                           float clamp = 0) {
+        const auto shape = [](const ops::Projection &p) {
+          return std::string(p.blocks().segments.front().name()) + ":" + std::to_string(p.outputSize);
+        };
+        name += " " + shape(a);
+        if (b) name += "+" + shape(*b);
+        shapes[name + "x" + std::to_string(a.inputSize)].push_back({i, &a, b, clamp});
+      };
+      if (l.isDsa) {
+        add("qkv+k", l.dsaQkv, &l.indexerK);
+        add("dsa-out", l.dsaWo);
+        add("index-q", l.indexerQB);
+      } else {
+        add("qkvg+ba", l.qkvg, &l.ba);
+        add("gdp-out", l.wo);
+      }
+      if (l.hasDenseFfn) {
+        add("dense-up+relu2", l.ffnUp, nullptr, m.config_.reluClamp);
+        add("dense-down", l.ffnDown);
+      }
+      if (l.hasMoe) {
+        add("latent-down", l.latentDown);
+        add("latent-up", l.latentUp);
+        add("shared-up+relu2", l.sharedUp, nullptr, m.config_.reluClamp);
+        add("shared-down", l.sharedDown);
+      }
+    }
+    const bool saved = m.fastTarget_;
+    bool pass = true;
+    std::printf("Trunk linear A/B, real weights, deterministic BF16 inputs, %u paired GPU samples\n", repeats);
+    for (uint32_t mode = 1; mode <= 6; ++mode) {
+      const bool packed = mode > 4;
+      const uint32_t rows = packed ? mode - 2 : mode;
+      double total[2]{};
+      size_t dispatches[2]{}, changed = 0;
+      std::printf("N=%u %s, GPU us per layer, effective GB/s, dispatches per shape\n", rows, packed ? "packed" : "single");
+      for (const auto &[name, cases] : shapes) {
+        const auto &c = cases.front();
+        const uint32_t k = c.a->inputSize, n = c.a->outputSize, extra = c.b ? c.b->outputSize : 0;
+        const auto buffer = [&](size_t elements) {
+          return m.backend_.allocateBuffer(elements * sizeof(uint16_t), metal::BufferStorage::Shared, "test/linear");
+        };
+        // One independent input and output per block. The MMA plan reads eight padded rows.
+        const auto input = buffer(cases.size() * 8 * k);
+        const size_t stride = size_t{8} * (n + extra);
+        const metal::MetalBuffer outputs[]{buffer(cases.size() * stride), buffer(cases.size() * stride)};
+        auto *x = static_cast<uint16_t *>(input.contents());
+        uint32_t seed = 1234567u + rows;
+        for (size_t j = 0; j < cases.size() * 8 * k; ++j) {
+          seed = 1664525u * seed + 1013904223u;
+          x[j] = roundBfloat16(float(int(seed >> 16) - 32768) / 8192.0f);
+        }
+        metal::CommandGraph graphs[2];
+        for (unsigned path : {0u, 1u}) {
+          m.fastTarget_ = path != 0;
+          std::memset(outputs[path].contents(), path ? 0x55 : 0xaa, outputs[path].sizeBytes());
+          for (size_t j = 0; j < cases.size(); ++j) {
+            const auto &item = cases[j];
+            const auto src = input.view(j * 16 * k, 16 * k);
+            const auto dst = outputs[path].view(j * stride * 2, 16 * n);
+            if (item.b) {
+              const auto other = outputs[path].view(j * stride * 2 + 16 * n, 16 * extra);
+              m.addTargetLinear(graphs[path], src, {*item.a, dst}, rows, packed,
+                                ops::resident::ProjectionOutput{*item.b, other});
+            } else {
+              m.addTargetLinear(graphs[path], src, {*item.a, dst}, rows, packed, {}, item.clamp);
+            }
+          }
+          dispatches[path] += graphs[path].dispatches().size();
+        }
+        m.fastTarget_ = saved;
+        const auto &kernel = graphs[1].dispatches().front().pipelineName;
+        if (kernel.starts_with("q80_")) changed += cases.size();
+        std::vector<double> samples[2];
+        for (uint64_t rep = 0; rep <= repeats; ++rep) {
+          for (unsigned i : {0u, 1u}) {
+            const unsigned path = (rep + i) % 2;
+            const auto t = m.backend_.submitCommandAsync(graphs[path].command()).wait();
+            if (!rep) continue;
+            if (!(t.gpuSeconds > 0)) throw std::runtime_error("linear-bench missing GPU timing");
+            samples[path].push_back(t.gpuSeconds * 1e6);
+          }
+        }
+        const auto *old = static_cast<const uint16_t *>(outputs[0].contents());
+        const auto *now = static_cast<const uint16_t *>(outputs[1].contents());
+        const uint32_t stored = kernel == "q80_direct_sgf" ? GGUF_TABLE16_ROWS : rows;
+        bool exact = true;
+        for (size_t j = 0; j < cases.size() && exact; ++j) {
+          for (size_t col = 0; col < stride; ++col) {
+            if (col < 8 * n ? col >= stored * n : col - 8 * n >= stored * extra) continue;
+            const size_t at = j * stride + col;
+            if (old[at] != now[at] || !std::isfinite(widenBfloat16(now[at]))) {
+              std::printf("FAIL %s block=%u element=%zu old=%04x new=%04x\n", name.c_str(), cases[j].layer,
+                          col, unsigned(old[at]), unsigned(now[at]));
+              exact = false;
+              break;
+            }
+          }
+        }
+        pass &= exact;
+        double us[2]{};
+        for (unsigned path : {0u, 1u}) {
+          auto &v = samples[path];
+          std::sort(v.begin(), v.end());
+          const double median = (v[v.size() / 2] + v[(v.size() - 1) / 2]) * 0.5;
+          total[path] += median;
+          us[path] = median / cases.size();
+        }
+        const auto bytes = [](const ops::Projection &p) {
+          const auto &s = p.blocks().segments.front();
+          return s.plane0.sizeBytes() + s.plane1.sizeBytes() + s.meta.sizeBytes();
+        };
+        const double kb = double(bytes(*c.a) + (c.b ? bytes(*c.b) : 0)) / 1000;
+        std::printf("  %-36s x%2zu %7.2f -> %7.2f us %4.0f -> %4.0f GB/s %zu -> %zu %s %s\n",
+                    name.c_str(), cases.size(), us[0], us[1], kb / us[0], kb / us[1], graphs[0].dispatches().size(),
+                    graphs[1].dispatches().size(), kernel.c_str(), exact ? "PASS" : "FAIL");
+      }
+      std::printf("  Sum of shape medians %.3f -> %.3f ms, dispatches %zu -> %zu, changed %zu groups\n",
+                  total[0] / 1000, total[1] / 1000, dispatches[0], dispatches[1], changed);
+      if (!changed) throw std::runtime_error("linear-bench did not exercise a fast projection");
+    }
+    return targetParity(m) && pass;
+  }
+
   static void restoreTest(NemoChonkModel &m) {
     if (!m.hasMtpProposalDist() || m.options_.maxSeqLen < 524 || m.options_.maxChunkRows < 4)
       throw std::invalid_argument("proxy-restore-test needs Q8 MTP, 524 positions and four chunk rows");
@@ -77,6 +262,7 @@ struct NemoProxyBenchmark {
     m.weightMemory().release();
     splash::test::restoreWeights(m.weightMemory());
     m.restoreState(boundary, snapshot);
+    m.seedDraftVocabulary(prompt, 0);
     const auto after = propose();
     if (std::memcmp(before.data(), after.data(), sizeof(before)) != 0)
       throw std::runtime_error("proxy changed after weight restore");
@@ -1087,7 +1273,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::fprintf(stderr, "usage: %s METALLIB GGUF_PATH [--parity REF] [--bench PROMPTS] "
-                             "[--repeats N] [--n-predict N] [--out JSON] [--lanes2-test] [--route-test] [--proxy-restore-test] [--proxy-test] [--mtp-bench] [--mtp-prompts JSON] [--profile] [--chunk N] [--int8]\n",
+                             "[--repeats N] [--n-predict N] [--out JSON] [--lanes2-test] [--linear-bench] [--route-test] [--proxy-restore-test] [--proxy-test] [--mtp-bench] [--mtp-prompts JSON] [--profile] [--chunk N] [--int8]\n",
                      argv[0]);
         return 2;
       }
@@ -1096,7 +1282,7 @@ int main(int argc, char **argv) {
       std::string parityPath, benchPath, mtpPromptsPath, outPath;
       uint32_t repeats = 3;
       uint32_t nPredict = 128;
-      bool doProfile = false;
+      bool doProfile = false, doLinearBench = false;
       bool doVerifyTest = false;
       bool lanesTest = false;
       bool doMtpBench = false, doProxyTest = false, doRouteTest = false, doRestoreTest = false;
@@ -1138,6 +1324,7 @@ int main(int argc, char **argv) {
           opts.aneSharedFfnBlocks = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--ane-min-rows" && i + 1 < argc)
           opts.aneMinRows = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (arg == "--linear-bench") doLinearBench = true;
         else if (arg == "--profile") doProfile = true;
         else if (arg == "--lanes2-test") lanesTest = true;
         else if (arg == "--verify-test") doVerifyTest = true;
@@ -1177,6 +1364,7 @@ int main(int argc, char **argv) {
                   double(mem.deviceCurrentAllocatedBytes) / (1024.0 * 1024.0 * 1024.0));
 
       int exitCode = 0;
+      if (doLinearBench && !NemoProxyBenchmark::linearBench(model, repeats)) exitCode = 1;
       if (doRouteTest) NemoProxyBenchmark::routeTest(model);
       if (doRestoreTest) NemoProxyBenchmark::restoreTest(model);
       if (!parityPath.empty()) {

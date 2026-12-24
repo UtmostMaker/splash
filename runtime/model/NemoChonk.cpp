@@ -550,7 +550,8 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       totalPositions_(totalPages_ * kv::kPageTokens),
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
-      useMmaMoe_(backend.capabilities().isApple7Or8()) {
+      useMmaMoe_(backend.capabilities().isApple7Or8()),
+      fastTarget_(backend.capabilities().appleGpuFamily == 8 && !envDisables("SPLASH_NEMO_FAST")) {
   const auto ggufPaths = findGgufsInDirectory(ggufPath);
   if (!options.lanes || options.lanes > maxLanes) throw std::invalid_argument("invalid resident lane count");
   lanes_.resize(options.lanes);
@@ -1035,8 +1036,8 @@ void NemoChonkModel::loadMtpWeights() {
   if (!mtpPath) return;
 
   try {
-    OpenGguf mtpOpen({*mtpPath});
-    const GgufFile &mf = mtpOpen.file();
+    auto source = std::make_unique<WeightSource>(*mtpPath);
+    const GgufFile mf(*source);
     const std::string p = "blk.40.";
     if (!mf.find(p + "nextn.eh_proj.weight")) {
       logWarning("NemoChonk MTP skipped (missing blk.40.nextn.eh_proj.weight in ", mtpPath->filename().string(), ")");
@@ -1099,6 +1100,8 @@ void NemoChonkModel::loadMtpWeights() {
     const auto downExpsS = lp.addRepack(mf, deSrc);
 
     mtp_.image = lp.finalize(backend_, weightMemory_->storage(), "nemochonk/mtp-blk40");
+    // TensorRows borrows the open file for restores. The parsed header can go.
+    mtpSource_ = std::move(source);
     weightBytes_ += mtp_.image.allocatedBytes();
 
     const auto viewC = [&](const ImagePacker::CopySlice &s) {
@@ -1696,7 +1699,7 @@ void NemoChonkModel::addShortcutMoeWeights(metal::CommandGraph &graph, const met
       uint64_t{rows} * config_.expertsPerToken / tileRows + config_.experts,
       uint64_t{rows} * config_.expertsPerToken));
 
-  if (draft && useProxy_ && rows <= 8 && config_.experts == 512 && config_.expertsPerToken == 10) {
+  if ((draft ? useProxy_ : fastTarget_) && rows <= 8 && config_.experts == 512 && config_.expertsPerToken == 10) {
     ops::resident::addLatentRoutesGroup(graph, moeScratch_, expProbsB, {rows, upCols, dnCols, config_.routedScale});
   } else {
     ops::resident::addBiasedRouteAndGroup(
@@ -1705,12 +1708,14 @@ void NemoChonkModel::addShortcutMoeWeights(metal::CommandGraph &graph, const met
         MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0});
   }
 
-  addLinear(graph, shortcutOut_, latentDown, moeLatent_, rows, {}, packed);
+  if (draft) addLinear(graph, shortcutOut_, latentDown, moeLatent_, rows, {}, packed);
+  else addTargetLinear(graph, shortcutOut_, {latentDown, moeLatent_}, rows, packed);
   ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, slotTable_, expertScales_, expertChunks,
                                   ffnRoutedNorm, moeNormed_, rows, tileRows, maxTiles, config_.moeLatent,
                                   config_.moeExpertFfn, config_.experts, config_.expertsPerToken, upFmt,
                                   dnFmt, config_.rmsEps, useMmaMoe_, packed);
-  addLinear(graph, moeNormed_, latentUp, routedOut_, rows, {}, packed);
+  if (draft) addLinear(graph, moeNormed_, latentUp, routedOut_, rows, {}, packed);
+  else addTargetLinear(graph, moeNormed_, {latentUp, routedOut_}, rows, packed);
 }
 
 void NemoChonkModel::reset(uint32_t lane) {
@@ -2013,6 +2018,19 @@ void NemoChonkModel::writePage(uint32_t page, std::span<const std::byte> src) {
   if (off != src.size()) throw std::logic_error("NemoChonk KV page write byte mismatch");
 }
 
+void NemoChonkModel::addTargetLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                                     ops::resident::ProjectionOutput first, uint32_t rows, bool packed,
+                                     std::optional<ops::resident::ProjectionOutput> second, float clamp) const {
+  if (fastTarget_ && rows <= 4) {
+    const auto &linear = rows == 1 || (packed && rows > GGUF_COLUMN_ROWS) ? linearDecode_ : linearPrefill_;
+    if (ops::resident::tryAddQ80(graph, linear, linearScratch_, input, first, second, rows, packed, clamp)) return;
+  }
+  const auto prepared = addLinear(graph, input, first.weights, first.output, rows, {}, packed);
+  if (second) addLinear(graph, input, second->weights, second->output, rows, prepared, packed);
+  if (clamp)
+    ops::resident::addClampedRelu2(graph, first.output, {uint64_t{rows} * first.weights.outputSize, clamp, 1.0f / clamp});
+}
+
 ops::PreparedInput NemoChonkModel::addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                              const ops::Projection &proj, const metal::MetalBuffer &output,
                                              uint32_t rows, ops::PreparedInput prepared, bool packed) const {
@@ -2073,7 +2091,8 @@ void NemoChonkModel::addDsa(metal::CommandGraph &graph, std::span<const NemoRows
     ops::resident::addLayerNorm(graph, normOut_, layer ? layer->idxQNormW : mtp_.idxQNormW,
                                 layer ? layer->idxQNormB : mtp_.idxQNormB, dsaIqIn_,
                                 NemoNormParams{rows, config_.hidden, config_.lnEps});
-    addLinear(graph, dsaIqIn_, layer ? layer->indexerQB : mtp_.indexerQB, dsaIq_, rows, {}, ranges.size() > 1);
+    if (layer) addTargetLinear(graph, dsaIqIn_, {layer->indexerQB, dsaIq_}, rows, ranges.size() > 1);
+    else addLinear(graph, dsaIqIn_, mtp_.indexerQB, dsaIq_, rows, {}, ranges.size() > 1);
     const auto tile = lin.ggufFloatTile(rows, 8, ops::QuantizedSegment::kFloat32);
     ops::addGgufFloat(graph, normOut_, layer ? layer->indexerProj : mtp_.indexerProj, dsaIw_, rows, 8, 0,
                       ops::FloatOutput::Float32, tile);
@@ -2213,8 +2232,8 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
         }
         aneMixer_->join(graph, qkvg_);
       } else {
-        const ops::PreparedInput prep = addLinear(graph, normOut_, l.qkvg, qkvg_, rows, {}, packed);
-        addLinear(graph, normOut_, l.ba, ba_, rows, prep, packed);
+        addTargetLinear(graph, normOut_, {l.qkvg, qkvg_}, rows, packed,
+                        ops::resident::ProjectionOutput{l.ba, ba_});
       }
 
       for (const auto &range : ranges) {
@@ -2233,7 +2252,7 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
                                        st.ssmState, convOut_, gdpBeta_, gdpDecay_, gdpOutF32_, gdpGated_, gp);
         }
       }
-      addLinear(graph, gdpGated_, l.wo, subUpdate_, rows, {}, packed);
+      addTargetLinear(graph, gdpGated_, {l.wo, subUpdate_}, rows, packed);
     } else {
       // DSA sparse MQA mixer.
       if (aneLayer) {
@@ -2245,12 +2264,12 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
         }
         aneMixer_->join(graph, dsaQkv_);
       } else {
-        const ops::PreparedInput prep = addLinear(graph, normOut_, l.dsaQkv, dsaQkv_, rows, {}, packed);
-        addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows, prep, packed);
+        addTargetLinear(graph, normOut_, {l.dsaQkv, dsaQkv_}, rows, packed,
+                        ops::resident::ProjectionOutput{l.indexerK, dsaIkRaw_});
       }
 
       addDsa(graph, ranges, rows, &l, false);
-      addLinear(graph, dsaAttnOut_, l.dsaWo, subUpdate_, rows, {}, packed);
+      addTargetLinear(graph, dsaAttnOut_, {l.dsaWo, subUpdate_}, rows, packed);
     }
 
     if (!l.hasDenseFfn && !l.hasMoe) {
@@ -2289,11 +2308,8 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
                                              rows, linearScratch_);
         aneFfn_->join(graph, subUpdate_);
       } else {
-        addLinear(graph, normOut_, l.ffnUp, denseInter_, rows, {}, packed);
-        const uint64_t count = uint64_t{rows} * config_.denseFfn;
-        ops::resident::addClampedRelu2(graph, denseInter_,
-                                       NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp});
-        addLinear(graph, denseInter_, l.ffnDown, subUpdate_, rows, {}, packed);
+        addTargetLinear(graph, normOut_, {l.ffnUp, denseInter_}, rows, packed, {}, config_.reluClamp);
+        addTargetLinear(graph, denseInter_, {l.ffnDown, subUpdate_}, rows, packed);
       }
     } else {
       if (!shortcutMoeRan) {
@@ -2311,11 +2327,8 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
         aneFfn_->join(graph, subUpdate_);
         routedFused = true;
       } else {
-        addLinear(graph, normOut_, l.sharedUp, denseInter_, rows, {}, packed);
-        const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
-        ops::resident::addClampedRelu2(graph, denseInter_,
-                                       NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp});
-        addLinear(graph, denseInter_, l.sharedDown, subUpdate_, rows, {}, packed);
+        addTargetLinear(graph, normOut_, {l.sharedUp, denseInter_}, rows, packed, {}, config_.reluClamp);
+        addTargetLinear(graph, denseInter_, {l.sharedDown, subUpdate_}, rows, packed);
       }
     }
 

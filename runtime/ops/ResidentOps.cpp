@@ -31,6 +31,79 @@ void addProxyProposal(metal::CommandGraph &graph, const Projection &head, const 
   graph.add("text_proxy_sample", {b.dist, tokens, next}, params, {rows, 1, 1}, {32, 1, 1});
 }
 
+bool tryAddQ80(metal::CommandGraph &graph, const Linear &linear, const LinearScratch &scratch,
+               const metal::MetalBuffer &input, ProjectionOutput first, std::optional<ProjectionOutput> second,
+               uint32_t rows, bool packed, float clamp) {
+  if (!rows || rows > 4 || (second && clamp)) return false;
+  const uint32_t k = first.weights.inputSize, n = first.weights.outputSize;
+  const uint32_t planRows = packed && rows > GGUF_COLUMN_ROWS ? 1u : rows;
+  const bool columns = planRows <= GGUF_COLUMN_ROWS;
+  const uint32_t stored = columns ? rows : GGUF_TABLE16_ROWS;
+  if (k < 256 || k % 64 || input.sizeBytes() < uint64_t{stored} * k * 2) return false;
+  const auto eligible = [&](ProjectionOutput t) {
+    const auto &p = t.weights;
+    if (p.blocks().segments.size() != 1 || p.destination != FloatOutput::BFloat16 ||
+        p.inputSize != k || p.rotation || p.lora || p.planeInputs() || p.outputSize % GGUF_TILE_COLUMNS ||
+        t.output.sizeBytes() < uint64_t{stored} * p.outputSize * 2) return false;
+    const auto &s = p.blocks().segments.front();
+    return s.layout == QuantizedSegment::Layout::Planes && s.formatId == GGUF_FMT_Q80 &&
+           !s.columnOffset && s.inputSize == k && s.outputSize && s.outputSize == p.outputSize;
+  };
+  if (!eligible(first) || (second && !eligible(*second))) return false;
+  const auto plan = linear.plan(first.weights, planRows);
+  const auto config = plan.configuration();
+  const float inv = clamp ? 1.0f / clamp : 0.0f;
+  if (columns) {
+    const auto unsplit = [](const LinearPlan &p) {
+      return p.passes().empty() && p.configuration().tile == LinearTile::GgufColumn && p.configuration().splits == 1;
+    };
+    if (!unsplit(plan) || (second && !unsplit(linear.plan(second->weights, planRows)))) return false;
+    const auto &a = first.weights.blocks().segments.front();
+    const auto &b = second ? second->weights.blocks().segments.front() : a;
+    const uint32_t extra = second ? b.outputSize : 0;
+    // The two-way walk needs an even number of groups in each of the eight parts.
+    const bool paired = rows <= 2 && n <= 3072 && k % (32 * GGUF_COLUMN_SPLITS * 2) == 0;
+    const uint32_t tile = 64 / (GGUF_COLUMN_SPLITS * (paired ? 2u : 1u));
+    graph.add(std::string(paired ? "q80_columns_pair_r" : "q80_columns_r") + std::to_string(rows),
+              {input, a.plane0, a.meta, first.output, b.plane0, b.meta, second ? second->output : first.output},
+              GgufQ80Params{k, n, extra, 1, 1, rows, clamp, inv}, {(n + extra) / tile, 1, 1}, {64, 1, 1});
+    return true;
+  }
+  // Keep the register plan's exact K partitions, including a narrow second projection's own split.
+  const auto direct = [&](const LinearPlan &p) {
+    const auto size = p.scratchSize();
+    return p.passes().empty() && p.input() == LinearInput::Table16F && p.storageRows() == stored &&
+           size.partials <= scratch.partials.sizeBytes() && size.counters <= scratch.counters.sizeBytes();
+  };
+  if (!direct(plan)) return false;
+  const auto emit = [&](ProjectionOutput t, uint32_t splits, ProjectionOutput u, uint32_t otherSplits) {
+    const auto &s = t.weights.blocks().segments.front(), &v = u.weights.blocks().segments.front();
+    const uint32_t width = otherSplits ? v.outputSize : 0;
+    metal::DispatchSize grid{s.outputSize / GGUF_TILE_COLUMNS, splits, 1};
+    if (width) grid = {(s.outputSize / GGUF_TILE_COLUMNS) * splits + (width / GGUF_TILE_COLUMNS) * otherSplits, 1, 1};
+    graph.add("q80_direct_sgf", {input, s.plane0, s.meta, t.output, v.plane0, v.meta, u.output,
+                                 scratch.partials, scratch.counters},
+              GgufQ80Params{k, s.outputSize, width, splits, otherSplits, rows, clamp, inv},
+              grid, {GGUF_REGISTER_THREADS, 1, 1});
+  };
+  if (second) {
+    const auto other = linear.plan(second->weights, rows);
+    if (!direct(other)) return false;
+    // Both partitions must fit at once. Otherwise reuse the scratch sequentially.
+    const auto left = plan.scratchSize(), right = other.scratchSize();
+    if (left.partials + right.partials <= scratch.partials.sizeBytes() &&
+        left.counters + right.counters <= scratch.counters.sizeBytes()) {
+      emit(first, config.splits, *second, other.configuration().splits);
+    } else {
+      emit(first, config.splits, first, 0);
+      emit(*second, other.configuration().splits, *second, 0);
+    }
+  } else {
+    emit(first, config.splits, first, 0);
+  }
+  return true;
+}
+
 void addBatchColumns(metal::CommandGraph &graph, const Linear &decode, const metal::MetalBuffer &input,
                      const Projection &proj, const metal::MetalBuffer &output, const LinearScratch &scratch,
                      uint32_t rows) {

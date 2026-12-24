@@ -61,6 +61,13 @@
 // 32-input groups of a column, retaining the unsplit tile's eight sums.
 #define GGUF_COLUMN_ORDERED_LANES 4u
 #define GGUF_COLUMN_ORDERED_COLUMNS (GGUF_COLUMN_COLUMNS / GGUF_COLUMN_ORDERED_LANES)
+// Plain BF16 Q8 projections. A positive scale applies clamped ReLU squared.
+struct GgufQ80Params {
+  uint32_t input_size, columns, second_columns, splits, second_splits, rows;
+  float scale, inv_scale;
+};
+static_assert(sizeof(GgufQ80Params) == 32, "Q8 projection parameters are 32 bytes on both sides");
+
 struct GgufColumnParams {
   uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS
   uint32_t input_size;  // K

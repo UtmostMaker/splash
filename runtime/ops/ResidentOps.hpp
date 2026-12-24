@@ -7,6 +7,7 @@
 #include "ops/MoE.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace splash::ops {
@@ -26,6 +27,16 @@ void addProxyPack(metal::CommandGraph &graph, const Projection &head, const Text
 void addProxyProposal(metal::CommandGraph &graph, const Projection &head, const TextProxyBuffers &b,
                       const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
                       const metal::MetalBuffer &next, const TextProxyParams &params, uint32_t rows);
+
+struct ProjectionOutput final {
+  const Projection &weights;
+  const metal::MetalBuffer &output;
+};
+
+// The caller retains the ordinary projection path for other layouts.
+[[nodiscard]] bool tryAddQ80(metal::CommandGraph &graph, const Linear &linear, const LinearScratch &scratch,
+                             const metal::MetalBuffer &input, ProjectionOutput first,
+                             std::optional<ProjectionOutput> second, uint32_t rows, bool packed, float clamp);
 
 void addBatchColumns(metal::CommandGraph &graph, const Linear &decode, const metal::MetalBuffer &input,
                      const Projection &proj, const metal::MetalBuffer &output, const LinearScratch &scratch,

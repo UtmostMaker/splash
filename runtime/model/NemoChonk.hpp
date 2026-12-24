@@ -408,6 +408,9 @@ private:
   NemoPendingCommand submitForward(std::span<const uint32_t> tokens, bool computeLogits, uint32_t logitRows,
                                    std::span<const uint32_t> pages, metal::CommandCompletion completion,
                                    std::span<const uint32_t> argmaxAllowMasks, bool verifyMode, uint32_t lane);
+  void addTargetLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                       ops::resident::ProjectionOutput first, uint32_t rows, bool packed,
+                       std::optional<ops::resident::ProjectionOutput> second = {}, float clamp = 0) const;
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                const ops::Projection &proj, const metal::MetalBuffer &output,
                                uint32_t rows, ops::PreparedInput prepared = {}, bool packed = false) const;
@@ -416,6 +419,7 @@ private:
 
   metal::MetalBackend &backend_;
   std::unique_ptr<OpenGguf> openGguf_;
+  std::unique_ptr<WeightSource> mtpSource_;
   std::unique_ptr<ManagedWeights> weightMemory_;
   NemoChonkConfig config_{};
   NemoChonkOptions options_{};
@@ -424,6 +428,7 @@ private:
   ops::Linear linearPrefill_;
   ops::Linear linearDecode_;
   bool useMmaMoe_ = true;
+  bool fastTarget_ = false;
 
   metal::MetalBuffer globalImage_;
   ops::EmbeddingWeights tokenEmbd_;
