@@ -293,6 +293,7 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
   opts.draftDirectory = std::move(draftDirectory);
+  if (envDisables("SPLASH_NEMO_EXACT")) opts.exactVerifyRows = 0;
   opts.enableMtp = !opts.draftDirectory.has_value() && !envDisables("SPLASH_NEMO_MTP");
   return opts;
 }
@@ -2067,7 +2068,7 @@ NemoPendingCommand NemoChonkModel::submitVerify(std::span<const uint32_t> tokens
 }
 
 void NemoChonkModel::addDsa(metal::CommandGraph &graph, std::span<const NemoRows> ranges, uint32_t rows,
-                             const LayerWeights *layer, bool cacheOnly) const {
+                             const LayerWeights *layer, bool cacheOnly, bool packed) const {
   const auto &st = layer ? dsaStates_[layer->dsaIndex] : mtpState_;
   const bool bf16 = !layer || options_.kvFormat == NemoKvFormat::BFloat16;
   const uint32_t stride = (config_.attnHeads + 2) * config_.headDim;
@@ -2091,8 +2092,8 @@ void NemoChonkModel::addDsa(metal::CommandGraph &graph, std::span<const NemoRows
     ops::resident::addLayerNorm(graph, normOut_, layer ? layer->idxQNormW : mtp_.idxQNormW,
                                 layer ? layer->idxQNormB : mtp_.idxQNormB, dsaIqIn_,
                                 NemoNormParams{rows, config_.hidden, config_.lnEps});
-    if (layer) addTargetLinear(graph, dsaIqIn_, {layer->indexerQB, dsaIq_}, rows, ranges.size() > 1);
-    else addLinear(graph, dsaIqIn_, mtp_.indexerQB, dsaIq_, rows, {}, ranges.size() > 1);
+    if (layer) addTargetLinear(graph, dsaIqIn_, {layer->indexerQB, dsaIq_}, rows, packed);
+    else addLinear(graph, dsaIqIn_, mtp_.indexerQB, dsaIq_, rows, {}, packed);
     const auto tile = lin.ggufFloatTile(rows, 8, ops::QuantizedSegment::kFloat32);
     ops::addGgufFloat(graph, normOut_, layer ? layer->indexerProj : mtp_.indexerProj, dsaIw_, rows, 8, 0,
                       ops::FloatOutput::Float32, tile);
@@ -2150,7 +2151,7 @@ void NemoChonkModel::addMtpPredict(metal::CommandGraph &graph, const metal::Meta
   ops::resident::addRmsNorm(graph, mtpResid_, mtp_.attnNorm, normOut_, NemoNormParams{rows, H, config_.rmsEps});
   const ops::PreparedInput prep = addLinear(graph, normOut_, mtp_.dsaQkv, dsaQkv_, rows, {}, packed);
   addLinear(graph, normOut_, mtp_.indexerK, dsaIkRaw_, rows, prep, packed);
-  addDsa(graph, ranges, rows, nullptr, cacheOnly);
+  addDsa(graph, ranges, rows, nullptr, cacheOnly, packed);
   if (cacheOnly) return;
   addLinear(graph, dsaAttnOut_, mtp_.dsaWo, subUpdate_, rows, {}, packed);
 
@@ -2178,7 +2179,9 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
   const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
                                                     config_.householder * (config_.ssmKeyDim + config_.ssmValDim));
   const uint32_t qkvgStride = convChannels + config_.ssmInner;
-  const bool packed = ranges.size() > 1;
+  // The register tiles of 3 to 8 rows sum in another order than a lone token's columns. A verified
+  // token must not depend on how many were drafted, so verification keeps the columns' order.
+  const bool packed = ranges.size() > 1 || (verifyMode && rows <= options_.exactVerifyRows);
 
   // 1. Token embeddings -> optional Pixtral image patch replacement -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
   ops::Embedding::add(graph, tokensBuf_, tokenEmbd_, subUpdate_, rows);
@@ -2268,7 +2271,7 @@ void NemoChonkModel::addTargetForward(metal::CommandGraph &graph, uint32_t rows,
                         ops::resident::ProjectionOutput{l.indexerK, dsaIkRaw_});
       }
 
-      addDsa(graph, ranges, rows, &l, false);
+      addDsa(graph, ranges, rows, &l, false, packed);
       addTargetLinear(graph, dsaAttnOut_, {l.dsaWo, subUpdate_}, rows, packed);
     }
 

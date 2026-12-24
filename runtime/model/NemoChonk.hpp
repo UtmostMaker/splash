@@ -83,6 +83,7 @@ struct NemoChonkOptions final {
   uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1024 ANE / 3072 GPU balanced)
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
   bool enableMtp = true;           // Load companion blk.40 MTP predictor when present in directory
+  uint32_t exactVerifyRows = 4;    // Largest verification that keeps a lone token's bits. More rows cost too much.
   uint32_t maxImagePatches = 0;    // Maximum Pixtral patches per image (0 disables vision encoder)
   std::optional<std::filesystem::path> draftDirectory; // Optional external DFlash2 draft directory
 };
@@ -379,7 +380,7 @@ private:
   };
   void stagePages(uint32_t lane, uint32_t count, std::span<const uint32_t> pages);
   void addDsa(metal::CommandGraph &graph, std::span<const NemoRows> ranges, uint32_t rows,
-              const LayerWeights *layer, bool cacheOnly) const;
+              const LayerWeights *layer, bool cacheOnly, bool packed) const;
   void loadWeights(const std::vector<std::filesystem::path> &ggufPaths);
   void loadMtpWeights();
   void loadDFlashWeights();

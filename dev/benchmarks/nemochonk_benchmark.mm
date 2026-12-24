@@ -176,7 +176,7 @@ struct NemoProxyBenchmark {
           dispatches[path] += graphs[path].dispatches().size();
         }
         m.fastTarget_ = saved;
-        const auto &kernel = graphs[1].dispatches().front().pipelineName;
+        const std::string kernel(graphs[1].dispatches().front().pipelineName);
         if (kernel.starts_with("q80_")) changed += cases.size();
         std::vector<double> samples[2];
         for (uint64_t rep = 0; rep <= repeats; ++rep) {
@@ -1002,6 +1002,7 @@ bool runVerifyTest(NemoChonkModel &model) {
     std::vector<uint32_t> scalarPreds(NEMO_MAX_VERIFY_ROWS);
     std::vector<std::vector<uint8_t>> scalarStates(NEMO_MAX_VERIFY_ROWS, std::vector<uint8_t>(snapBase.size()));
     std::vector<float> scalarLastLogits;
+    std::vector<std::vector<float>> scalarLogits;
 
     uint32_t cur = anchor;
     for (uint32_t k = 0; k < NEMO_MAX_VERIFY_ROWS; ++k) {
@@ -1010,6 +1011,7 @@ bool runVerifyTest(NemoChonkModel &model) {
       const uint32_t pred = model.argmaxToken();
       scalarPreds[k] = pred;
       model.captureState(scalarStates[k]);
+      scalarLogits.emplace_back(model.logits().begin(), model.logits().end());
       if (k + 1 == NEMO_MAX_VERIFY_ROWS) {
         const auto lg = model.logits();
         scalarLastLogits.assign(lg.begin(), lg.end());
@@ -1036,7 +1038,8 @@ bool runVerifyTest(NemoChonkModel &model) {
     uint32_t tokTotal = 0;
     float maxLogitDiff = 0.0f;
 
-    for (uint32_t N : {1u, 2u, 4u, 8u}) {
+    std::string bits;
+    for (uint32_t N : {1u, 2u, 3u, 4u, 5u, 8u}) {
       model.restoreState(P, snapBase);
       std::vector<uint32_t> subIn(seqInput.begin(), seqInput.begin() + N);
       std::vector<uint32_t> subMasks(N, NEMO_ALLOW_ALL);
@@ -1065,6 +1068,12 @@ bool runVerifyTest(NemoChonkModel &model) {
         }
       }
 
+      bool sameBits = true;
+      for (uint32_t j = 0; j < N; ++j) {
+        const auto row = model.logitsAt(j);
+        sameBits = sameBits && std::memcmp(row.data(), scalarLogits[j].data(), row.size_bytes()) == 0;
+      }
+
       const uint32_t commitK = (N >= 4u) ? (N - 1u) : N;
       std::vector<uint8_t> slotSnap(snapBase.size());
       model.captureVerifySlot(commitK - 1u, slotSnap);
@@ -1075,6 +1084,8 @@ bool runVerifyTest(NemoChonkModel &model) {
         std::printf("  FAIL P=%u N=%u k=%u verify slot mismatch after commit\n", P, N, commitK);
         slotOk = false;
       }
+      sameBits = sameBits && postCommit == scalarStates[commitK - 1u];
+      bits += " N=" + std::to_string(N) + (sameBits ? ":exact" : ":DIFFERENT");
       if (N <= 2u && postCommit != scalarStates[commitK - 1u]) {
         std::printf("  FAIL P=%u N=%u k=%u N<=2 state mismatch vs scalar\n", P, N, commitK);
         exactOk = false;
@@ -1095,6 +1106,7 @@ bool runVerifyTest(NemoChonkModel &model) {
     std::printf("  P=%-4u: rollback=%s col_exact(N1..2)=%s slot_exact=%s finite=%s tok_match=%u/%u max_logit_diff=%.4f\n",
                 P, rbOk ? "PASS" : "FAIL", exactOk ? "PASS" : "FAIL", slotOk ? "PASS" : "FAIL",
                 finiteOk ? "PASS" : "FAIL", tokMatches, tokTotal, maxLogitDiff);
+    std::printf("    all logits and states against one token at a time:%s\n", bits.c_str());
   }
 
   // Timing sweep for N=1, 2, 3, 4, 8 at sparse P=3072
@@ -1326,6 +1338,8 @@ int main(int argc, char **argv) {
           opts.aneMinRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--linear-bench") doLinearBench = true;
         else if (arg == "--profile") doProfile = true;
+        else if (arg == "--exact-rows" && i + 1 < argc)
+          opts.exactVerifyRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--lanes2-test") lanesTest = true;
         else if (arg == "--verify-test") doVerifyTest = true;
         else if (arg == "--proxy-restore-test") doRestoreTest = true;
