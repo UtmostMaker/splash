@@ -1,5 +1,4 @@
 #include "model/ResidentDecoder.hpp"
-#include "model/DraftDepth.hpp"
 #include "model/LogitScan.hpp"
 #include "model/LookupProposals.hpp"
 
@@ -480,8 +479,8 @@ struct ResidentDecoder::Sequence final {
     std::optional<uint32_t> token;
   };
 
-  // Lossless speculative rejection sampling against DFlash2's candidate distribution Q.
-  VerifySampledResult verifyDFlashSampled(std::span<const float> logits, const NemoDFlashProposalDist &draft,
+  // Lossless speculative rejection sampling against the draft's candidate distribution Q.
+  VerifySampledResult verifyDraftSampled(std::span<const float> logits, const NemoDFlashProposalDist &draft,
                                           ModelStepResult &result) {
     const auto &p = sampling;
     ScoredToken best;
@@ -655,6 +654,7 @@ StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
 void ResidentDecoder::suspend(uint64_t id) {
   auto &sequence = active(id);
   model_.dropImages(sequence.lane);
+  mtpDepths_ = sequence.mtpDepths;
   active_[sequence.lane].reset();
   sequence.lane = maxLanes;
   std::vector<float>().swap(sequence.savedLogits);
@@ -670,7 +670,7 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.limit = request.maxNewTokens;
   sequence.gpuArgmaxValid = false;
   sequence.pendingToken.reset();
-  sequence.mtpDepths = {};
+  sequence.mtpDepths = mtpDepths_;
   sequence.dflashAccNum = 3.5;
   sequence.dflashAccDen = 5.0;
   sequence.dflashCooldown = 0;
@@ -678,6 +678,7 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
     sequence.lookup.append(request.prompt.subspan(sequence.lookup.tokens().size()));
   }
   model_.reset(lane);
+  model_.seedDraftVocabulary(request.prompt, lane);
   model_.prepareImages(request, lane);
   telemetry_.imageEncodes += static_cast<uint64_t>(request.images.size());
   sequence.lane = lane;
@@ -1019,9 +1020,14 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     auto &input = inputs[width];
     input[0] = *token;
     std::copy(props.begin(), props.end(), input.begin() + 1);
-    const uint64_t draftSeed = dflashDepth ? s.random() : 0u;
+    // A draft drawn from its own distribution is accepted more often than its best token, where
+    // verification can use that distribution. Elsewhere the best token matches most.
+    const bool sampledMtp = mtpDepth > 0u && model_.hasMtpProposalDist() && s.sampling.temperature > 0.0F &&
+                            !s.hasPenalties() && !s.budgetNear(mtpDepth + 1u);
+    const uint64_t draftSeed = dflashDepth || sampledMtp ? s.random() : 0u;
+    const float draftTemperature = dflashDepth || sampledMtp ? s.sampling.temperature : 0.0F;
     batch[width++] = {s.lane,      {input.data(), supplied}, item.pageTable, s.allowMask(), mtpDepth,
-                      dflashDepth, s.sampling.temperature,   draftSeed};
+                      dflashDepth, draftTemperature,         draftSeed};
     rows += count;
     s.gpuArgmaxValid = true;
     if (s.constrained) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
@@ -1038,7 +1044,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       }
     }
     const auto stepStart = AwakeClock::now();
-    step->finish[i] = [this, &s, offset, count, mtpDepth, dflashDepth, timedMtp, lanesNow = items.size(), stepStart,
+    step->finish[i] = [this, &s, offset, count, mtpDepth, dflashDepth, sampledMtp, timedMtp, lanesNow = items.size(),
+                       stepStart,
                        props = std::move(props), slot = std::move(slot), capture, pickToken, ticket = step.get()](ModelStepResult &r) mutable {
       if (count == 1) {
         if (timedMtp) s.mtpDepths.record(0, 0, millisecondsSince(stepStart), lanesNow);
@@ -1059,14 +1066,15 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       r.draftedTokens = static_cast<uint32_t>(props.size());
       uint32_t accepted = 1u;
       bool stopEarly = false;
-      const bool useDFlashSampled =
-          dflashDepth > 0u && s.sampling.temperature > 0.0F && !s.constrained && !s.hasPenalties() &&
-          !s.budgetNear(dfCount + 1u);
+      const bool useDraftSampled =
+          sampledMtp || (dflashDepth > 0u && s.sampling.temperature > 0.0F && !s.constrained && !s.hasPenalties() &&
+                         !s.budgetNear(dfCount + 1u));
       for (uint32_t j = 0; j < props.size(); ++j) {
         std::optional<uint32_t> next;
         bool matched = false;
-        if (useDFlashSampled) {
-          const auto ver = s.verifyDFlashSampled(model_.logitsAt(offset + j), model_.dflashProposalDist(j, s.lane), r);
+        if (useDraftSampled) {
+          const auto dist = sampledMtp ? model_.mtpProposalDist(j, s.lane) : model_.dflashProposalDist(j, s.lane);
+          const auto ver = s.verifyDraftSampled(model_.logitsAt(offset + j), dist, r);
           next = ver.token;
           matched = ver.accepted && next && *next == props[j];
         } else {

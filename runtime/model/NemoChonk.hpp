@@ -208,6 +208,8 @@ public:
   [[nodiscard]] bool hasMtp() const noexcept { return hasMtp_; }
   [[nodiscard]] bool hasMtpProposalDist() const noexcept { return useProxy_; }
   [[nodiscard]] NemoDFlashProposalDist mtpProposalDist(uint32_t index, uint32_t lane = 0) const;
+  // Lets MTP draft the rare tokens a resumed prompt used lately. Snapshots leave them out.
+  void seedDraftVocabulary(std::span<const uint32_t> tokens, uint32_t lane = 0);
   [[nodiscard]] bool hasDFlash() const noexcept { return hasDFlash_; }
   [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
   [[nodiscard]] NemoDFlashProposalDist dflashProposalDist(uint32_t index, uint32_t lane = 0) const;

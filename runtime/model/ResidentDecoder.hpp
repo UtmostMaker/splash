@@ -1,5 +1,6 @@
 #pragma once
 
+#include "model/DraftDepth.hpp"
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/SlotFile.hpp"
@@ -119,6 +120,7 @@ private:
   std::shared_ptr<StateStaging> stateStaging_;
   Sequence &active(uint64_t id) const;
   std::vector<std::optional<uint64_t>> active_;
+  DraftDepth mtpDepths_;  // What the last request learned, for the next one to start from.
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };
 

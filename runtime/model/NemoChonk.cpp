@@ -263,7 +263,7 @@ uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoKv
   const bool proxy = useMtp && !envDisables("SPLASH_NEMO_PROXY");
   const ProxyLayout layout(lanes);
   const uint64_t proxyBytes = proxy ? layout.image + layout.workspace + lanes * sizeof(ProxyRing) : 0;
-  const uint64_t snapshot = (proxy ? sizeof(ProxyRing) : 0) + kGdpBytes + (useMtp ? 3072 * sizeof(uint16_t) : 0) + dflashWindowBytes;
+  const uint64_t snapshot = kGdpBytes + (useMtp ? 3072 * sizeof(uint16_t) : 0) + dflashWindowBytes;
   const uint64_t extra = lanes > 1 ? snapshot + pages * sizeof(uint32_t) + 2 * vocabulary * sizeof(float) : 0;
   const uint64_t dflashExtra = hasDFlash ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0ULL;
   return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + 33 * snapshot + extra + kvBytes + scoreBytes + visionBytes +
@@ -1181,6 +1181,12 @@ void NemoChonkModel::ProxyRing::note(std::span<const uint32_t> tokens) {
   }
 }
 
+void NemoChonkModel::seedDraftVocabulary(std::span<const uint32_t> tokens, uint32_t lane) {
+  auto &ring = lanes_.at(lane).ring;
+  ring = {};
+  if (useProxy_) ring.note(tokens.last(std::min<size_t>(tokens.size(), 16384u)));
+}
+
 void NemoChonkModel::stageProxy(metal::CommandGraph &graph, std::span<const NemoDecodeLane> batch,
                                 TextProxyParams &params) {
   auto *pairs = static_cast<uint32_t *>(proxy_.pairs.contents());
@@ -1851,7 +1857,6 @@ uint64_t NemoChonkModel::stateSnapshotBytes() const noexcept {
   }
   if (hasMtp_) {
     total += lanes_.front().prevReadout.sizeBytes();
-    if (proxy_.dist) total += sizeof(ProxyRing);
   }
   if (hasDFlash_) {
     total += lanes_.front().draftWindow->buffer().sizeBytes();
@@ -1878,10 +1883,6 @@ void NemoChonkModel::captureState(std::span<uint8_t> dst, uint32_t lane) const {
   if (hasMtp_) {
     std::memcpy(dst.data() + off, state.prevReadout.contents(), state.prevReadout.sizeBytes());
     off += state.prevReadout.sizeBytes();
-    if (proxy_.dist) {
-      std::memcpy(dst.data() + off, &state.ring, sizeof(ProxyRing));
-      off += sizeof(ProxyRing);
-    }
   }
   if (hasDFlash_) {
     const auto &win = state.draftWindow->buffer();
@@ -1912,21 +1913,6 @@ void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> sr
     std::memcpy(state.prevReadout.contents(), src.data() + off, state.prevReadout.sizeBytes());
     off += state.prevReadout.sizeBytes();
     state.mtpDrafted = 0;
-    if (proxy_.dist) {
-      ProxyRing ring;
-      std::memcpy(&ring, src.data() + off, sizeof(ring));
-      if (ring.count > TEXT_PROXY_CTX_ROWS || ring.cursor >= TEXT_PROXY_CTX_ROWS ||
-          (ring.count < TEXT_PROXY_CTX_ROWS && ring.cursor != ring.count))
-        throw std::invalid_argument("invalid proxy snapshot");
-      state.ring = {};
-      for (uint32_t i = 0; i < ring.count; ++i) {
-        const uint32_t tok = ring.ids[(ring.cursor + TEXT_PROXY_CTX_ROWS - ring.count + i) % TEXT_PROXY_CTX_ROWS];
-        state.ring.note({&tok, 1});
-      }
-      if (state.ring.count != ring.count) throw std::invalid_argument("invalid proxy tokens");
-      state.ring = ring;
-      off += sizeof(ring);
-    }
   }
   if (hasDFlash_) {
     const auto &win = state.draftWindow->buffer();
@@ -2721,12 +2707,6 @@ void NemoChonkModel::captureVerifySlot(uint32_t rowIndex, std::span<uint8_t> dst
     const auto *src = static_cast<const uint8_t *>(lastNormOut_.contents());
     std::memcpy(dst.data() + off, src + size_t{physRow} * rowBytes, rowBytes);
     off += rowBytes;
-    if (proxy_.dist) {
-      auto ring = state.ring;
-      ring.note({static_cast<const uint32_t *>(tokensBuf_.contents()) + state.offset, rowIndex + 1u});
-      std::memcpy(dst.data() + off, &ring, sizeof(ring));
-      off += sizeof(ring);
-    }
   }
   if (hasDFlash_) {
     const uint32_t wantCommitted = rowIndex + 1u;
@@ -2787,8 +2767,8 @@ NemoDFlashProposalDist NemoChonkModel::mtpProposalDist(uint32_t index, uint32_t 
   const auto &state = lanes_.at(lane);
   if (!useProxy_ || !state.pending || index >= state.mtpDrafted) throw std::out_of_range("MTP proposal index");
   const auto &d = static_cast<const TextProxySampleDist *>(proxy_.dist.contents())[lane * 3u + index];
-  if (d.count != TEXT_PROXY_TOP || d.token != draftedToken(index, lane))
-    throw std::runtime_error("invalid MTP proposal");
+  // Without a distribution the proposal has probability zero, so verification rejects it.
+  if (d.count != TEXT_PROXY_TOP || d.token != draftedToken(index, lane)) return {draftedToken(index, lane), {}, {}};
   return {d.token, {d.ids, d.count}, {d.probs, d.count}};
 }
 

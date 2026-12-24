@@ -8,7 +8,7 @@
 namespace splash::model {
 
 // Picks how many tokens a predictor drafts before each verification: the depth
-// with the most expected tokens per millisecond. It learns, for one request,
+// with the most expected tokens per millisecond. It learns
 // how often each draft position is accepted once those before it were, and how
 // long a cycle of each depth takes with one or two active lanes.
 class DraftDepth final {
