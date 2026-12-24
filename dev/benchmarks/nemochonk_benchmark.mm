@@ -226,6 +226,25 @@ void runProfile(metal::MetalBackend &backend, NemoChonkModel &model, const std::
     metal::BackendInstrumentation::setDispatchProfiling(backend, false);
     printProfileTable("Decode 1 token (sparse top-2048 DSA, pos ~3073)", decSparseTimings,
                       fusedDecSparse.gpuSeconds * 1e3);
+
+    // 4) Verify rows at the same depth, over real tokens so the routes differ from row to row.
+    for (const uint32_t rows : {2u, 3u, 4u, 8u}) {
+      const std::span<const uint32_t> tokens(longPrompt.data() + 100, rows);
+      const std::vector<uint32_t> masks(rows, NEMO_ALLOW_ALL);
+      double fused = 0.0;
+      std::vector<metal::DispatchTiming> timings;
+      for (int pass = 0; pass < 3; ++pass) {
+        metal::BackendInstrumentation::setDispatchProfiling(backend, pass == 2);
+        auto command = model.submitVerify(tokens, {}, masks);
+        const auto stats = model.finishVerify(command);
+        if (pass == 1) fused = stats.gpuSeconds * 1e3;
+        if (pass == 2) timings = metal::BackendInstrumentation::takeDispatchProfile(backend);
+        model.commitVerify(1);
+      }
+      metal::BackendInstrumentation::setDispatchProfiling(backend, false);
+      const std::string title = "Verify " + std::to_string(rows) + " rows (sparse top-2048 DSA, pos ~3075)";
+      printProfileTable(title.c_str(), timings, fused);
+    }
   }
   (void)fusedDense;
 }
