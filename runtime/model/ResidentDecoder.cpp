@@ -541,7 +541,7 @@ struct ResidentDecoder::Sequence final {
     }
     const double qProp = qProb(draft.token);
     const double u = std::generate_canonical<double, 53>(random);
-    if (qProp > 0.0 && u * qProp <= pProp) return {true, draft.token};
+    if (qProp > 0.0 && u * qProp < pProp) return {true, draft.token};
 
     auto drawFrom = [&](const std::vector<DistEntry> &d) -> uint32_t {
       const double draw = std::generate_canonical<double, 53>(random);
@@ -1048,9 +1048,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
                        stepStart,
                        props = std::move(props), slot = std::move(slot), capture, pickToken, ticket = step.get()](ModelStepResult &r) mutable {
       if (count == 1) {
-        if (timedMtp) s.mtpDepths.record(0, 0, millisecondsSince(stepStart), lanesNow);
         s.retainHead(model_, offset, r);
         if (ticket->verifyPending) model_.commitVerify(1, s.lane);
+        if (timedMtp) s.mtpDepths.record(0, 0, millisecondsSince(stepStart), lanesNow);
         if (slot) {
           model_.captureState(slot->span(), s.lane);
           r.capturedStates.push_back(std::make_shared<NemoCompositeState>(std::move(slot), stateFile_, stateStaging_));

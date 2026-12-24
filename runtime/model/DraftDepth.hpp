@@ -45,7 +45,7 @@ public:
     const double before = cost(costs, drafted);
     // A cycle that also waited for something else must not hide a good depth.
     const double sample = std::min(milliseconds, 1.5 * before);
-    costs.milliseconds[drafted] = costs.seen[drafted] ? before + 0.15 * (sample - before) : milliseconds;
+    costs.milliseconds[drafted] = costs.seen[drafted] ? before + 0.15 * (sample - before) : sample;
     costs.seen[drafted] = std::max(cycle_, 1u);
     costs.latest = drafted;
     if (drafted) lastDraft_ = cycle_;
