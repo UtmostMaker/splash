@@ -472,6 +472,25 @@ void runProfile(metal::MetalBackend &backend, NemoChonkModel &model, const std::
     metal::BackendInstrumentation::setDispatchProfiling(backend, false);
     printProfileTable("Decode 1 token (sparse top-2048 DSA, pos ~3073)", decSparseTimings,
                       fusedDecSparse.gpuSeconds * 1e3);
+
+    // 4) Verify rows at the same depth, over real tokens so the routes differ from row to row.
+    for (const uint32_t rows : {2u, 3u, 4u, 8u}) {
+      const std::span<const uint32_t> tokens(longPrompt.data() + 100, rows);
+      const std::vector<uint32_t> masks(rows, NEMO_ALLOW_ALL);
+      double fused = 0.0;
+      std::vector<metal::DispatchTiming> timings;
+      for (int pass = 0; pass < 3; ++pass) {
+        metal::BackendInstrumentation::setDispatchProfiling(backend, pass == 2);
+        auto command = model.submitVerify(tokens, {}, masks);
+        const auto stats = model.finishVerify(command);
+        if (pass == 1) fused = stats.gpuSeconds * 1e3;
+        if (pass == 2) timings = metal::BackendInstrumentation::takeDispatchProfile(backend);
+        model.commitVerify(1);
+      }
+      metal::BackendInstrumentation::setDispatchProfiling(backend, false);
+      const std::string title = "Verify " + std::to_string(rows) + " rows (sparse top-2048 DSA, pos ~3075)";
+      printProfileTable(title.c_str(), timings, fused);
+    }
   }
   (void)fusedDense;
 }
@@ -895,25 +914,34 @@ bool runVerifyTest(NemoChonkModel &model) {
   // Timing sweep for N=1, 2, 3, 4, 8 at sparse P=3072
   std::vector<uint8_t> snap3k(model.stateSnapshotBytes());
   model.captureState(snap3k);
-  std::printf("  Verify wall-time at P=3072 (sparse top-2048):\n");
-  for (uint32_t N : {1u, 2u, 3u, 4u, 8u}) {
-    std::vector<uint32_t> tin(N, 1032u);
-    std::vector<uint32_t> masks(N, NEMO_ALLOW_ALL);
-    std::vector<double> wallMs;
-    for (int r = 0; r < 8; ++r) {
+  std::printf("  Verify cycles at P=3072 (sparse top-2048), GPU ms at 10/50/90 %%, wall median:\n");
+  // Equal rows share their experts, spread ones do not. One accepted row a cycle, as after a rejected draft.
+  for (const bool spread : {false, true}) {
+    for (uint32_t N : {1u, 2u, 3u, 4u, 8u}) {
+      const std::vector<uint32_t> masks(N, NEMO_ALLOW_ALL);
+      std::vector<double> wall, gpu;
       model.restoreState(3072u, snap3k);
-      const auto t0 = Clock::now();
-      if (N == 1u) {
-        model.decode(1032u);
-      } else {
-        auto cmd = model.submitVerify(tin, {}, masks);
-        model.finishVerify(cmd);
-        model.commitVerify(N);
+      for (uint32_t r = 0; r < 34u; ++r) {
+        std::vector<uint32_t> tin(N, 1032u);
+        if (spread)
+          for (uint32_t i = 0; i < N; ++i) tin[i] = 1032u + (977u * i + 7919u * r) % 100000u;
+        const auto t0 = Clock::now();
+        double gpuMs = 0.0;
+        if (N == 1u) {
+          gpuMs = model.decode(tin[0]).gpuSeconds * 1e3;
+        } else {
+          auto cmd = model.submitVerify(tin, {}, masks);
+          gpuMs = model.finishVerify(cmd).gpuSeconds * 1e3;
+          model.commitVerify(1u);
+        }
+        if (r < 4u) continue;
+        wall.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        gpu.push_back(gpuMs);
       }
-      const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-      if (r >= 2) wallMs.push_back(ms);
+      std::sort(gpu.begin(), gpu.end());
+      std::printf("    %s N=%u: gpu %.1f / %.1f / %.1f wall=%.2f\n", spread ? "spread" : "equal ", N, gpu[3], gpu[15],
+                  gpu[27], medianOf(wall));
     }
-    std::printf("    N=%u: median=%.2f ms/cycle\n", N, medianOf(wallMs));
   }
   return allOk;
 }
