@@ -60,9 +60,9 @@ private:
     uint32_t latest = 0;
   };
 
-  // Verify rows of an M2 Max plus one predictor pass a draft. Only the ratios
-  // matter: they scale the latest timed depth to one not timed yet.
-  static constexpr std::array<double, maximum + 1> kPrior{25.0, 31.0, 38.5, 42.0};
+  // Cycles measured on an M2 Max at 3,088 tokens, drafts included. Only the
+  // ratios matter: they scale the latest timed depth to one not timed yet.
+  static constexpr std::array<double, maximum + 1> kPrior{26.2, 32.8, 41.0, 45.4};
 
   static double cost(const Costs &costs, uint32_t depth) noexcept {
     if (costs.seen[depth]) return costs.milliseconds[depth];
