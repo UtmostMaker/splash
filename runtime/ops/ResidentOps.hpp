@@ -34,9 +34,9 @@ struct ProjectionOutput final {
 };
 
 // The caller retains the ordinary projection path for other layouts.
-[[nodiscard]] bool tryAddQ80(metal::CommandGraph &graph, const Linear &linear, const LinearScratch &scratch,
-                             const metal::MetalBuffer &input, ProjectionOutput first,
-                             std::optional<ProjectionOutput> second, uint32_t rows, bool packed, float clamp);
+[[nodiscard]] bool tryAddQ80(metal::CommandGraph &graph, const Linear &linear, const metal::MetalBuffer &input,
+                             ProjectionOutput first, std::optional<ProjectionOutput> second, uint32_t rows, bool packed,
+                             float clamp);
 
 void addBatchColumns(metal::CommandGraph &graph, const Linear &decode, const metal::MetalBuffer &input,
                      const Projection &proj, const metal::MetalBuffer &output, const LinearScratch &scratch,

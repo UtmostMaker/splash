@@ -40,7 +40,6 @@
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/quant_formats.h"
-#include "metal/kernels/common/q80_output.h"
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/split_reduce.h"
 
@@ -393,34 +392,16 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
   else return s;
 }
 
-// Inverse of klogical and xt_offset for one Table16F operand. The odd
-// fragments keep the same factor as write_input, including its rounding.
-inline void q80_input(device const bfloat *x, uint width, uint group, uint fm, uint fn,
-                      thread float2 (&bv)[4]) {
-  const uint base = fn * width + group * 32 + (fm / 2) * 4;
-#pragma unroll
-  for (uint h = 0; h < 2; ++h) {
-    device const bfloat *ptr = x + base + h * 16;
-    const bfloat4 a = *reinterpret_cast<device const bfloat4 *>(ptr);
-    const bfloat4 b = *reinterpret_cast<device const bfloat4 *>(ptr + width);
-    const uint e = fm & 1;
-    bv[2 * h] = float2(float(a[e]), float(b[e]));
-    bv[2 * h + 1] = float2(float(a[e + 2]), float(b[e + 2])) * 0.0625f;
-  }
-}
-
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
 // L request lanes of eight rows, one K partition (tg.y) of `splits`, into a destination of type Out; F32 widens the
 // operands for Apple7/8.
-template <class F, uint L, GgufEpilogue Ep, bool F32 = false, bool Direct = false, class Out>
-inline void decode(device const TableElem<F32 && !Direct> *table, device const float *sums, device uchar *w0,
+template <class F, uint L, GgufEpilogue Ep, bool F32 = false, class Out>
+inline void decode(device const TableElem<F32> *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device Out *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const LutPair<F, F32> *lut, threadgroup Coef<F> *coefs,
-                   threadgroup uint *arrival, float scale = 0, float inv_scale = 0, uint rows = GGUF_TABLE16_ROWS) {
-  static_assert(!Direct || (F32 && L == 1 && F::Id == GGUF_FMT_Q80 && Ep == EpNone && is_same_v<Out, bfloat>),
-                "direct input requires one BF16 Q8 tile");
+                   threadgroup uint *arrival) {
   typedef Shape<F, F32> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
@@ -457,13 +438,10 @@ inline void decode(device const TableElem<F32 && !Direct> *table, device const f
     }
   };
   typedef TableElem<F32> T;
-  device const vec<T, 8> *xt = nullptr;
-  device const float *seeds = nullptr, *s32 = nullptr;
-  if constexpr (!Direct) {
-    xt = reinterpret_cast<device const vec<T, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
-    seeds = sums + ulong(first) * GGUF_TABLE16_SPAN_SEEDS;
-    s32 = sums + table16_sums32_offset(K) + ulong(first) * GGUF_TABLE16_SPAN_SUMS;
-  }
+  device const vec<T, 8> *xt =
+      reinterpret_cast<device const vec<T, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
+  device const float *seeds = sums + ulong(first) * GGUF_TABLE16_SPAN_SEEDS;
+  device const float *s32 = sums + table16_sums32_offset(K) + ulong(first) * GGUF_TABLE16_SPAN_SUMS;
 
   float2 acc[L][2];
 #pragma unroll
@@ -511,19 +489,15 @@ inline void decode(device const TableElem<F32 && !Direct> *table, device const f
             cs[nf][q] = F::coef(mt[nf][q], 0).s.x;
           }
         if (i + 1 < n) fetch(i + 1);
+        device const vec<T, 8> *xs = xt + ulong(i) * (GGUF_TABLE16_SPAN_VALUES / 8);
 #pragma unroll
         for (uint q = 0; q < 2; ++q) {
 #pragma unroll
           for (uint r = 0; r < L; ++r) {
+            const vec<T, 8> bq = xs[ulong(r) * K + (8 * q + fm) * 4 + c];
             vec<InputType<F32>, 2> bv[4];
-            if constexpr (Direct) {
-              q80_input(table, K, 2 * (first + i) + q, fm, fn, bv);
-            } else {
-              device const vec<T, 8> *xs = xt + ulong(i) * (GGUF_TABLE16_SPAN_VALUES / 8);
-              const vec<T, 8> bq = xs[ulong(r) * K + (8 * q + fm) * 4 + c];
 #pragma unroll
-              for (uint f = 0; f < 4; ++f) bv[f] = reinterpret_cast<thread const vec<T, 2> *>(&bq)[f];
-            }
+            for (uint f = 0; f < 4; ++f) bv[f] = reinterpret_cast<thread const vec<T, 2> *>(&bq)[f];
 #pragma unroll
             for (uint nf = 0; nf < 2; ++nf) {
               float2 dot = float2(0);
@@ -801,8 +775,7 @@ inline void decode(device const TableElem<F32 && !Direct> *table, device const f
 #pragma unroll
       for (uint i = 0; i < 2; ++i) {
         const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        if constexpr (Direct) out[at] = q80_output(bfloat(acc[r][nf][i]), fn + i < rows ? scale : 0.0f, inv_scale);
-        else out[at] = gguf_epilogue<Ep, Out>(acc[r][nf][i], aux, at);
+        out[at] = gguf_epilogue<Ep, Out>(acc[r][nf][i], aux, at);
       }
     }
 }
@@ -1071,38 +1044,6 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
 }
 
 } // namespace gguf_sg
-
-// Each projection keeps its own split grid and MMA chains. Flatten the grids
-// for a pair and give the second projection its own partials and counters.
-kernel void q80_direct_sgf(device const bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
-                            device uchar *m0 [[buffer(2)]], device bfloat *out0 [[buffer(3)]],
-                            device uchar *w1 [[buffer(4)]], device uchar *m1 [[buffer(5)]],
-                            device bfloat *out1 [[buffer(6)]], device coherent(device) float *partials [[buffer(7)]],
-                            device atomic_uint *counters [[buffer(8)]], constant GgufQ80Params &p [[buffer(9)]],
-                            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint arrival;
-  threadgroup half2 unused[1];
-  threadgroup float coefs[gguf_sg::kCoefs<FmtQ80, true>];
-  const uint narrow = (p.second_columns / GGUF_TILE_COLUMNS) * p.second_splits;
-  const bool second = tg.x < narrow;
-  const uint width = second ? p.second_columns : p.columns;
-  uint2 tile = tg;
-  if (narrow) {
-    const uint index = second ? tg.x : tg.x - narrow;
-    const uint tiles = width / GGUF_TILE_COLUMNS;
-    tile = uint2(index % tiles, index / tiles);
-    if (second && p.splits > 1 && p.second_splits > 1) {
-      partials += ulong(p.columns) * p.splits * GGUF_TABLE16_ROWS;
-      counters += p.columns / GGUF_TILE_COLUMNS;
-    }
-  }
-  device uchar *w = second ? w1 : w0;
-  const GgufDecodeParams params{p.input_size, second ? p.second_splits : p.splits, width, 0, 0};
-  gguf_sg::decode<FmtQ80, 1, EpNone, true, true>(input, nullptr, w, w, second ? m1 : m0, second ? out1 : out0,
-                                                partials, counters, input, params, tile, tid, sg, lane,
-                                                unused, coefs, &arrival, p.scale, p.inv_scale, p.rows);
-}
 
 // Table16 for `lanes` eight-row tiles of `width` inputs: one simdgroup per (span, row).
 kernel void decode_linear_gguf_prepare(device const bfloat *input [[buffer(0)]],

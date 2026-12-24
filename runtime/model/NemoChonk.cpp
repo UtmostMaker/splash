@@ -2024,7 +2024,7 @@ void NemoChonkModel::addTargetLinear(metal::CommandGraph &graph, const metal::Me
                                      std::optional<ops::resident::ProjectionOutput> second, float clamp) const {
   if (fastTarget_ && rows <= 4) {
     const auto &linear = rows == 1 || (packed && rows > GGUF_COLUMN_ROWS) ? linearDecode_ : linearPrefill_;
-    if (ops::resident::tryAddQ80(graph, linear, linearScratch_, input, first, second, rows, packed, clamp)) return;
+    if (ops::resident::tryAddQ80(graph, linear, input, first, second, rows, packed, clamp)) return;
   }
   const auto prepared = addLinear(graph, input, first.weights, first.output, rows, {}, packed);
   if (second) addLinear(graph, input, second->weights, second->output, rows, prepared, packed);

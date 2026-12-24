@@ -135,7 +135,8 @@ struct NemoProxyBenchmark {
     const bool saved = m.fastTarget_;
     bool pass = true;
     std::printf("Trunk linear A/B, real weights, deterministic BF16 inputs, %u paired GPU samples\n", repeats);
-    for (uint32_t mode = 1; mode <= 6; ++mode) {
+    // Rows 1 and 2, then 3 and 4 as verification packs them.
+    for (const uint32_t mode : {1u, 2u, 5u, 6u}) {
       const bool packed = mode > 4;
       const uint32_t rows = packed ? mode - 2 : mode;
       double total[2]{};
@@ -190,7 +191,7 @@ struct NemoProxyBenchmark {
         }
         const auto *old = static_cast<const uint16_t *>(outputs[0].contents());
         const auto *now = static_cast<const uint16_t *>(outputs[1].contents());
-        const uint32_t stored = kernel == "q80_direct_sgf" ? GGUF_TABLE16_ROWS : rows;
+        const uint32_t stored = rows;
         bool exact = true;
         for (size_t j = 0; j < cases.size() && exact; ++j) {
           for (size_t col = 0; col < stride; ++col) {
